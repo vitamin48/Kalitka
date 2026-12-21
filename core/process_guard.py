@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import psutil
+
+from config.settings import APP_DIR, SERVICE_NAME
+
+logger = logging.getLogger(__name__)
+
+COMPETING_PROCESS_NAMES = {
+    "winws.exe",
+    "winws2.exe",
+    "goodbyedpi.exe",
+    "zapret.exe",
+    "zapret2ui.exe",
+    "byedpi.exe",
+    "ciadpi.exe",
+    "spoofdpi.exe",
+}
+
+COMPETING_SERVICE_KEYWORDS = (
+    "zapret",
+    "winws",
+    "goodbyedpi",
+    "byedpi",
+)
+
+VPN_PROCESS_NAMES = {
+    "happ.exe",
+    "v2rayn.exe",
+    "nekoray.exe",
+    "nekobox.exe",
+    "amneziavpn.exe",
+    "wireguard.exe",
+    "openvpn.exe",
+    "openvpn-gui.exe",
+    "clash-verge.exe",
+    "warp-svc.exe",
+    "cloudflare warp.exe",
+}
+
+VPN_SERVICE_MAP = {
+    "warp-svc.exe": "CloudflareWARP",
+    "amneziavpn.exe": "AmneziaVPN-service",
+}
+
+FOREIGN_TUN_REGEX = re.compile(
+    r"\b(tun\d*|utun\d*|wintun|wireguard|openvpn|amnezia|happ|sing-tun|nekobox|cloudflarewarp|warp)\b"
+    r"|tap-windows|wintun\s+userspace|vpn",
+    re.IGNORECASE,
+)
+
+IGNORED_ADAPTER_REGEX = re.compile(
+    r"hyper-v|vethernet|vmware|virtualbox|loopback|bluetooth|teredo|isatap|wan miniport|kernel debug",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class CompetitorReport:
+    processes: list[tuple[int, str, str]] = field(default_factory=list)
+    services: list[tuple[str, str]] = field(default_factory=list)
+    windivert_busy_by_other: bool = False
+    vpn_processes: list[tuple[int, str]] = field(default_factory=list)
+    foreign_tun_adapters: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def has_conflicts(self) -> bool:
+        return bool(self.processes or self.services or self.windivert_busy_by_other)
+
+
+def _is_inside_app_dir(exe_path: str) -> bool:
+    if not exe_path or exe_path == "<unknown>":
+        return False
+    try:
+        app_resolved = str(APP_DIR.resolve()).lower().rstrip("\\/")
+        exe_resolved = str(Path(exe_path).resolve()).lower()
+        return exe_resolved.startswith(app_resolved + "\\")
+    except Exception:
+        return False
+
+
+def get_active_foreign_tun_adapters(own_adapter_name: str = "z2yt-tun") -> list[tuple[str, str]]:
+    """Detect any currently UP foreign VPN/TUN network adapter (ignoring our own z2yt-tun)."""
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
+        "Select-Object Name,InterfaceDescription | ConvertTo-Json -Compress"
+    )
+    found: list[tuple[str, str]] = []
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return found
+
+        parsed = json.loads(res.stdout.strip())
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+
+        own_low = own_adapter_name.lower()
+        for item in parsed:
+            name = str(item.get("Name") or "").strip()
+            desc = str(item.get("InterfaceDescription") or "").strip()
+            if not name or name.lower() == own_low:
+                continue
+            combined = f"{name} {desc}"
+            if IGNORED_ADAPTER_REGEX.search(combined):
+                continue
+            if FOREIGN_TUN_REGEX.search(combined):
+                found.append((name, desc))
+    except Exception as exc:
+        logger.debug("Failed to inspect active TUN adapters: %s", exc)
+    return found
+
+
+def _query_service_state(service_name: str) -> str | None:
+    try:
+        res = subprocess.run(
+            ["sc.exe", "query", service_name],
+            capture_output=True,
+            text=True,
+            encoding="cp866",
+            errors="replace",
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return None
+        for line in res.stdout.splitlines():
+            if "STATE" in line or "СОСТОЯНИЕ" in line:
+                return line.strip()
+        return "EXISTS"
+    except Exception as exc:
+        logger.debug("sc query %s error: %s", service_name, exc)
+        return None
+
+
+def _list_running_services() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    try:
+        res = subprocess.run(
+            ["sc.exe", "query", "type=", "service", "state=", "active"],
+            capture_output=True,
+            text=True,
+            encoding="cp866",
+            errors="replace",
+            timeout=10,
+        )
+        current_name = ""
+        for raw in res.stdout.splitlines():
+            line = raw.strip()
+            if line.startswith("SERVICE_NAME:") or line.startswith("ИМЯ_СЛУЖБЫ:"):
+                current_name = line.split(":", 1)[1].strip()
+            elif (line.startswith("DISPLAY_NAME:") or line.startswith("ВЫВОДИМОЕ_ИМЯ:")) and current_name:
+                display = line.split(":", 1)[1].strip()
+                low_name = current_name.lower()
+                low_disp = display.lower()
+                if low_name != SERVICE_NAME.lower():
+                    if any(k in low_name or k in low_disp for k in COMPETING_SERVICE_KEYWORDS):
+                        found.append((current_name, display))
+                current_name = ""
+    except Exception as exc:
+        logger.exception("Failed to enumerate active services: %s", exc)
+    return found
+
+
+def check_competitors(own_winws2_running: bool = False, check_tuns: bool = False) -> CompetitorReport:
+    """Detect competing DPI bypass processes/services, occupied WinDivert, and running VPN clients."""
+    report = CompetitorReport()
+
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            name_orig = proc.info.get("name") or ""
+            name = name_orig.lower()
+            exe = proc.info.get("exe") or "<unknown>"
+
+            if name in COMPETING_PROCESS_NAMES:
+                if own_winws2_running and name == "winws2.exe" and _is_inside_app_dir(exe):
+                    continue
+                report.processes.append((proc.info["pid"], name_orig, exe))
+            elif name in VPN_PROCESS_NAMES:
+                report.vpn_processes.append((proc.info["pid"], name_orig))
+            elif name in ("sing-box.exe", "xray.exe") and not _is_inside_app_dir(exe):
+                report.vpn_processes.append((proc.info["pid"], name_orig))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    report.services = _list_running_services()
+
+    if not own_winws2_running and not report.processes:
+        for drv in ("WinDivert", "WinDivert14"):
+            state = _query_service_state(drv)
+            if state and "RUNNING" in state.upper():
+                report.windivert_busy_by_other = True
+                logger.warning("Driver %s is currently RUNNING without our process: %s", drv, state)
+
+    if check_tuns:
+        report.foreign_tun_adapters = get_active_foreign_tun_adapters()
+
+    logger.info(
+        "Competitor check: processes=%s, services=%s, windivert_busy=%s, vpn=%s, foreign_tuns=%s",
+        report.processes,
+        report.services,
+        report.windivert_busy_by_other,
+        report.vpn_processes,
+        report.foreign_tun_adapters,
+    )
+    return report
+
+
+def stop_competitors(report: CompetitorReport) -> list[str]:
+    """Stop competing DPI bypass services/processes after explicit user confirmation."""
+    actions: list[str] = []
+
+    for svc_name, _ in report.services:
+        try:
+            res = subprocess.run(
+                ["sc.exe", "stop", svc_name],
+                capture_output=True,
+                text=True,
+                encoding="cp866",
+                errors="replace",
+                timeout=10,
+            )
+            if res.returncode == 0:
+                actions.append(f"Служба '{svc_name}' остановлена.")
+            else:
+                actions.append(f"Служба '{svc_name}': {res.stdout.strip() or res.stderr.strip()}")
+        except Exception as exc:
+            actions.append(f"Не удалось остановить службу '{svc_name}': {exc}")
+
+    time.sleep(0.4)
+
+    for pid, name, _ in report.processes:
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                proc.kill()
+            actions.append(f"Процесс '{name}' (PID {pid}) завершён.")
+        except psutil.NoSuchProcess:
+            actions.append(f"Процесс '{name}' (PID {pid}) уже завершился.")
+        except Exception as exc:
+            actions.append(f"Не удалось завершить '{name}' (PID {pid}): {exc}")
+
+    if report.windivert_busy_by_other or report.processes or report.services:
+        for drv in ("WinDivert", "WinDivert14"):
+            state = _query_service_state(drv)
+            if state and "RUNNING" in state.upper():
+                subprocess.run(["sc.exe", "stop", drv], capture_output=True, timeout=8)
+                actions.append(f"Драйвер {drv} остановлен.")
+
+    logger.info("Stopped competitors: %s", actions)
+    return actions
+
+
+def stop_vpn_conflicts(report: CompetitorReport) -> list[str]:
+    """Stop ONLY running conflicting VPN processes/services without uninstalling them from disk."""
+    actions: list[str] = []
+    stopped_services: set[str] = set()
+
+    for _, name in report.vpn_processes:
+        svc = VPN_SERVICE_MAP.get(name.lower())
+        if svc and svc not in stopped_services:
+            stopped_services.add(svc)
+            try:
+                state = _query_service_state(svc)
+                if state and "RUNNING" in state.upper():
+                    subprocess.run(["sc.exe", "stop", svc], capture_output=True, timeout=10)
+                    actions.append(f"Служба '{svc}' временно остановлена (программа не удалена).")
+            except Exception as exc:
+                actions.append(f"Не удалось остановить службу '{svc}': {exc}")
+
+    if stopped_services:
+        time.sleep(0.8)
+
+    for pid, name in report.vpn_processes:
+        try:
+            proc = psutil.Process(pid)
+            if proc.is_running():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                actions.append(f"Процесс '{name}' (PID {pid}) закрыт.")
+        except psutil.NoSuchProcess:
+            continue
+        except Exception as exc:
+            actions.append(f"Не удалось закрыть '{name}' (PID {pid}): {exc}")
+
+    logger.info("Stopped conflicting VPN processes/services: %s", actions)
+    return actions

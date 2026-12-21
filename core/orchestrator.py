@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+import logging
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import psutil
+
+from config.settings import (
+    APP_DIR,
+    AUTOSTART_TASK_NAME,
+    BG_RUNNER_PS1,
+    LAUNCH_VBS,
+    RUNTIME_DOMAINS_DISCORD,
+    RUNTIME_DOMAINS_YOUTUBE,
+    SINGBOX_CONFIG_FILE,
+    SINGBOX_EXE,
+    TG_PROXY_EXE,
+    USQUE_EXE,
+    USQUE_LOG_FILE,
+    WARP_CONFIG_FILE,
+    load_state,
+)
+from core.engine import Winws2Engine, build_winws2_args
+from core.updater import BundlePaths
+from modules.discord import build_discord_raw_args
+from modules.router_singbox import write_singbox_config
+from modules.telegram import build_tg_proxy_args
+from modules.warp import build_usque_args
+from modules.youtube import build_youtube_raw_args
+
+logger = logging.getLogger(__name__)
+
+OUR_BINARIES = ("winws2.exe", "tg-ws-proxy.exe", "usque.exe", "sing-box.exe")
+
+
+def _is_our_proc(proc: psutil.Process) -> bool:
+    try:
+        exe = proc.exe()
+        if not exe:
+            return False
+        app_root = str(APP_DIR.resolve()).lower().rstrip("\\/")
+        return str(Path(exe).resolve()).lower().startswith(app_root + "\\")
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+
+
+def get_combine_status() -> dict[str, list[int]]:
+    running: dict[str, list[int]] = {name: [] for name in OUR_BINARIES}
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in running and _is_our_proc(proc):
+                running[name].append(proc.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return running
+
+
+def is_any_combine_running() -> bool:
+    st = get_combine_status()
+    return any(pids for pids in st.values())
+
+
+def is_adapter_up(adapter_name: str = "z2yt-tun") -> bool:
+    escaped = adapter_name.replace("'", "''")
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             f"(Get-NetAdapter -Name '{escaped}' -ErrorAction SilentlyContinue).Status"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        return res.stdout.strip().lower() == "up"
+    except Exception:
+        return False
+
+
+def _stop_targets(targets: tuple[str, ...]) -> list[str]:
+    stopped: list[str] = []
+    for target in targets:
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                if (proc.info.get("name") or "").lower() == target and _is_our_proc(proc):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                    stopped.append(f"Остановлен {target} (PID {proc.info['pid']})")
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    return stopped
+
+
+def stop_all_combine_processes() -> list[str]:
+    # Stop sing-box first so TUN tears down cleanly before usque/winws2
+    return _stop_targets(("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe"))
+
+
+def _flush_dns_cache() -> None:
+    try:
+        subprocess.run(["ipconfig.exe", "/flushdns"], capture_output=True, timeout=6)
+    except Exception:
+        pass
+
+
+def is_warp_running() -> tuple[bool, bool, bool]:
+    """Return (usque_alive, singbox_alive, z2yt_tun_up)."""
+    st = get_combine_status()
+    return bool(st.get("usque.exe")), bool(st.get("sing-box.exe")), is_adapter_up("z2yt-tun")
+
+
+def stop_warp_only() -> list[str]:
+    """Stop ONLY sing-box.exe + usque.exe and flush FakeIP DNS cache (leaves winws2 & tg-ws-proxy running)."""
+    logger.info("Stopping WARP only (sing-box + usque)...")
+    stopped = _stop_targets(("sing-box.exe", "usque.exe"))
+    time.sleep(0.4)
+    _flush_dns_cache()
+    stopped.append("Кэш DNS (включая FakeIP) очищен (ipconfig /flushdns).")
+    return stopped
+
+
+def _wait_local_port(port: int, timeout_sec: float = 5.0) -> bool:
+    deadline = time.perf_counter() + timeout_sec
+    while time.perf_counter() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Start ONLY usque.exe -> sing-box.exe in detached background (leaves winws2 & tg-ws-proxy untouched)."""
+    if not USQUE_EXE.exists():
+        return False, "usque.exe не найден. Настройте модуль WARP в Настройках."
+    if not SINGBOX_EXE.exists():
+        return False, "sing-box.exe не найден. Настройте модуль WARP в Настройках."
+    if not WARP_CONFIG_FILE.exists():
+        return False, "Не найден warp_config.json. Сначала выполните регистрацию WARP."
+
+    state = load_state()
+    modules = list(enabled_modules or state.get("enabled_modules") or ["warp"])
+    if "warp" not in modules:
+        modules.append("warp")
+
+    u_alive, sb_alive, tun_up = is_warp_running()
+    if u_alive and sb_alive and tun_up:
+        return True, "WARP (usque + sing-box TUN) уже запущен и работает."
+
+    # Clean partial/stale WARP processes before fresh start
+    _stop_targets(("sing-box.exe", "usque.exe"))
+    time.sleep(0.3)
+    _flush_dns_cache()
+
+    cfg_path = write_singbox_config(state, modules)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
+    usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
+    logger.info("Starting WARP usque: %s", usque_cmd)
+    with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
+        subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True)
+
+    warp_port = int(state.get("warp_socks_port") or 1080)
+    if not _wait_local_port(warp_port, timeout_sec=5.0):
+        _stop_targets(("usque.exe",))
+        return False, f"usque.exe не открыл локальный SOCKS5 порт {warp_port}. Проверьте {USQUE_LOG_FILE}."
+
+    time.sleep(0.4)
+    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+    logger.info("Starting WARP sing-box: %s", sb_cmd)
+    subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+
+    for _ in range(16):
+        if is_adapter_up("z2yt-tun"):
+            time.sleep(0.5)
+            return True, "WARP (usque + sing-box z2yt-tun) успешно запущен."
+        time.sleep(0.25)
+
+    return False, "sing-box запущен, но интерфейс z2yt-tun не перешёл в состояние Up. Проверьте лог singbox.log."
+
+
+def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    stop_warp_only()
+    time.sleep(0.4)
+    return start_warp_only(enabled_modules)
+
+
+def is_autostart_installed() -> bool:
+    try:
+        res = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK_NAME],
+            capture_output=True,
+            text=True,
+            encoding="cp866",
+            errors="replace",
+            timeout=6,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def remove_combine_autostart() -> str:
+    if not is_autostart_installed():
+        return "Задача автозапуска комбайна не была установлена."
+    res = subprocess.run(
+        ["schtasks.exe", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"],
+        capture_output=True,
+        text=True,
+        encoding="cp866",
+        errors="replace",
+        timeout=8,
+    )
+    if res.returncode == 0:
+        return f"Задача автозапуска '{AUTOSTART_TASK_NAME}' удалена."
+    return f"Не удалось удалить задачу '{AUTOSTART_TASK_NAME}': {res.stdout.strip() or res.stderr.strip()}"
+
+
+def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> list[str]:
+    blocks: list[str] = []
+    if "youtube" in enabled_modules:
+        yt_block = build_youtube_raw_args(state, RUNTIME_DOMAINS_YOUTUBE)
+        if yt_block:
+            blocks.append(yt_block)
+    if "discord" in enabled_modules:
+        dc_block = build_discord_raw_args(RUNTIME_DOMAINS_DISCORD)
+        if dc_block:
+            blocks.append(dc_block)
+
+    combined: list[str] = []
+    for idx, blk in enumerate(blocks):
+        if idx > 0:
+            combined.append("--new")
+        combined.extend(blk)
+    return combined
+
+
+def _ps_quote(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
+    """Generate pure-ASCII bg-runner.ps1 and launch-hidden.vbs with exact ordered startup."""
+    lines: list[str] = [
+        '$ErrorActionPreference = "SilentlyContinue"',
+        f'$AppDir = {_ps_quote(str(APP_DIR))}',
+    ]
+
+    if ("youtube" in enabled_modules or "discord" in enabled_modules) and bundle is not None:
+        raw_args = build_combined_winws2_raw_args(state, enabled_modules)
+        if raw_args:
+            winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
+            ps_args = ", ".join(_ps_quote(a) for a in winws_args)
+            lines.extend([
+                f'$winwsExe = {_ps_quote(str(bundle.winws2_exe))}',
+                f'$winwsDir = {_ps_quote(str(bundle.winws2_exe.parent))}',
+                f'$winwsArgs = @({ps_args})',
+                'Start-Process -FilePath $winwsExe -WorkingDirectory $winwsDir -ArgumentList ($winwsArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
+                'Start-Sleep -Milliseconds 900',
+            ])
+
+    if "telegram" in enabled_modules and TG_PROXY_EXE.exists():
+        tg_args = build_tg_proxy_args(state, with_log_file=True)
+        ps_tg = ", ".join(_ps_quote(a) for a in tg_args)
+        lines.extend([
+            f'$tgExe = {_ps_quote(str(TG_PROXY_EXE))}',
+            f'$tgArgs = @({ps_tg})',
+            'Start-Process -FilePath $tgExe -ArgumentList ($tgArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
+        ])
+
+    if "warp" in enabled_modules and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+        usque_args = build_usque_args(state)
+        ps_usque = ", ".join(_ps_quote(a) for a in usque_args)
+        warp_port = int(state.get("warp_socks_port") or 1080)
+        lines.extend([
+            f'$usqueExe = {_ps_quote(str(USQUE_EXE))}',
+            f'$usqueArgs = @({ps_usque})',
+            'Start-Process -FilePath $usqueExe -ArgumentList ($usqueArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
+            'for ($i = 0; $i -lt 20; $i++) {',
+            f'  try {{ $c = New-Object Net.Sockets.TcpClient("127.0.0.1", {warp_port}); $c.Close(); break }} catch {{ Start-Sleep -Milliseconds 250 }}',
+            '}',
+            'Start-Sleep -Milliseconds 500',
+        ])
+        if SINGBOX_EXE.exists():
+            write_singbox_config(state, enabled_modules)
+            lines.extend([
+                f'$sbExe = {_ps_quote(str(SINGBOX_EXE))}',
+                f'$sbCfg = {_ps_quote(str(SINGBOX_CONFIG_FILE))}',
+                'Start-Process -FilePath $sbExe -ArgumentList @("run", "-c", "`"$sbCfg`"") -WindowStyle Hidden',
+            ])
+
+    BG_RUNNER_PS1.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+
+    vbs_code = (
+        'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+        'ps1 = fso.GetParentFolderName(WScript.ScriptFullName) & "\\bg-runner.ps1"\r\n'
+        'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1 & """", 0, False\r\n'
+    )
+    LAUNCH_VBS.write_text(vbs_code, encoding="ascii")
+
+
+def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
+    """Create a single elevated Task Scheduler entry running ordered hidden startup after logon."""
+    state = load_state()
+    if "warp" in enabled_modules:
+        write_singbox_config(state, enabled_modules)
+    _write_autostart_scripts(bundle, state, enabled_modules)
+
+    ps_register = (
+        "$ErrorActionPreference = 'Stop';"
+        "$userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name;"
+        f"$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"{LAUNCH_VBS}\"';"
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId;"
+        "$trigger.Delay = 'PT6S';"
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero);"
+        "$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest;"
+        f"Register-ScheduledTask -TaskName '{AUTOSTART_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null"
+    )
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", ps_register],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=12,
+    )
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip()
+        logger.error("Failed to register combine autostart task: %s", err)
+        return False, f"Ошибка регистрации задачи автозапуска: {err}"
+
+    stop_all_combine_processes()
+    time.sleep(0.4)
+    subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
+    time.sleep(2.5)
+    return True, f"Автозапуск '{AUTOSTART_TASK_NAME}' установлен (скрытый режим, правильный порядок запуска) и запущен!"
+
+
+def start_combine_detached(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
+    """Start all selected modules detached in background without Task Scheduler."""
+    state = load_state()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
+    if ("youtube" in enabled_modules or "discord" in enabled_modules) and bundle is not None:
+        raw_args = build_combined_winws2_raw_args(state, enabled_modules)
+        if raw_args:
+            winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
+            subprocess.Popen(
+                [str(bundle.winws2_exe)] + winws_args,
+                cwd=str(bundle.winws2_exe.parent),
+                creationflags=flags,
+                close_fds=True,
+            )
+            time.sleep(0.8)
+
+    if "telegram" in enabled_modules and TG_PROXY_EXE.exists():
+        tg_cmd = [str(TG_PROXY_EXE)] + build_tg_proxy_args(state, with_log_file=True)
+        subprocess.Popen(tg_cmd, creationflags=flags, close_fds=True)
+
+    if "warp" in enabled_modules and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+        usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
+        with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
+            subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True)
+        _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0)
+        time.sleep(0.4)
+        if SINGBOX_EXE.exists():
+            cfg_path = write_singbox_config(state, enabled_modules)
+            subprocess.Popen([str(SINGBOX_EXE), "run", "-c", str(cfg_path)], creationflags=flags, close_fds=True)
+            time.sleep(1.2)
+
+
+def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
+    """Flush DNS, stop stale combine processes, and cleanly restart all enabled modules in background."""
+    logger.info("Restarting combine in background for modules: %s", enabled_modules)
+    _flush_dns_cache()
+    stop_all_combine_processes()
+    time.sleep(0.5)
+
+    state = load_state()
+    if "warp" in enabled_modules:
+        write_singbox_config(state, enabled_modules)
+
+    if is_autostart_installed():
+        _write_autostart_scripts(bundle, state, enabled_modules)
+        subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
+        time.sleep(2.8)
+    else:
+        start_combine_detached(bundle, enabled_modules)
+
+    status = get_combine_status()
+    started = [name for name, pids in status.items() if pids]
+    if started:
+        return True, f"Комбайн перезапущен ({', '.join(started)})."
+    return False, "Не удалось запустить процессы комбайна. Проверьте логи диагностики."
+
+
+def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[str]) -> list[subprocess.Popen]:
+    """Start all selected modules attached to the current session in proper order."""
+    state = load_state()
+    procs: list[subprocess.Popen] = []
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    if ("youtube" in enabled_modules or "discord" in enabled_modules) and bundle is not None:
+        raw_args = build_combined_winws2_raw_args(state, enabled_modules)
+        if raw_args:
+            eng = Winws2Engine(bundle)
+            eng.start(RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args, enable_debug_log=True)
+            if eng.process:
+                procs.append(eng.process)
+            time.sleep(0.8)
+
+    if "telegram" in enabled_modules and TG_PROXY_EXE.exists():
+        tg_cmd = [str(TG_PROXY_EXE)] + build_tg_proxy_args(state, with_log_file=True)
+        logger.info("Starting tg-ws-proxy: %s", tg_cmd)
+        procs.append(subprocess.Popen(tg_cmd, creationflags=creationflags))
+
+    if "warp" in enabled_modules and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+        usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
+        logger.info("Starting usque: %s", usque_cmd)
+        lf = USQUE_LOG_FILE.open("w", encoding="utf-8")
+        procs.append(subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags))
+        time.sleep(1.8)
+        if SINGBOX_EXE.exists():
+            cfg_path = write_singbox_config(state, enabled_modules)
+            sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+            logger.info("Starting sing-box: %s", sb_cmd)
+            procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))
+
+    return procs
