@@ -102,7 +102,7 @@ logger = logging.getLogger(__name__)
 MODULE_META = [
     ("youtube", "YouTube (Zapret 2 / winws2.exe)"),
     ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),
-    ("telegram", "Telegram (tg-ws-proxy-rs, локальный MTProto 127.0.0.1:1443; без WARP звонки не работают)"),
+    ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; с WARP звонки автоматически идут через WARP)"),
     ("warp", "Cloudflare WARP (usque MASQUE + единый TUN sing-box, russia_inside + domains_warp.txt)"),
 ]
 
@@ -547,8 +547,14 @@ def run_automatic_wizard() -> str:
     # 3. Telegram (tg-ws-proxy-rs)
     if "telegram" in modules:
         console.print("\n[bold cyan]=== Настройка модуля: Telegram (tg-ws-proxy-rs) ===[/bold cyan]")
-        console.print(
-            "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. Без WARP звонки не работают.[/dim]")
+        if "warp" in modules:
+            console.print(
+                "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), а UDP-звонки автоматически пойдут через WARP!")
+            console.print(
+                "[dim]Совет в Telegram: Настройки → Конфиденциальность → Звонки → Peer-to-Peer → «Никогда».[/dim]")
+        else:
+            console.print(
+                "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. Без WARP звонки не работают.[/dim]")
         tg_ok, tg_msg = configure_telegram_module(console)
         console.print(f"[{'green' if tg_ok else 'yellow'}]{tg_msg}[/{'green' if tg_ok else 'yellow'}]")
 
@@ -569,6 +575,10 @@ def run_automatic_wizard() -> str:
                 f"  [bold]{RUNTIME_DOMAINS_WARP}[/bold]\n"
                 f"[dim](Расширенные geosite-списки можно изменить в разделе «Настройки» -> «Cloudflare WARP»).[/dim]"
             )
+            if "telegram" not in modules:
+                console.print(
+                    "[cyan]Модуль Telegram не выбран — весь трафик Telegram (чаты, медиа и звонки) автоматически направлен через WARP без настройки прокси![/cyan]")
+
             _, rs_warnings = download_selected_rulesets(geosites, console=console)
             for w in rs_warnings:
                 console.print(f"  [yellow]! {w}[/yellow]")
@@ -683,10 +693,15 @@ def run_diagnostics_wizard() -> str:
             link = get_tg_proxy_link(port, str(state.get("tg_secret") or ""))
             console.print(
                 f"  [{'green' if alive else 'yellow'}][{'OK' if alive else 'STOP'}][/{'green' if alive else 'yellow'}] Telegram WS proxy 127.0.0.1:{port}")
+            if "warp" in modules:
+                console.print("  [dim]Звонки Telegram (UDP) автоматически маршрутизируются через WARP.[/dim]")
             if alive:
                 offer_open_tg_link(link, console, delay_sec=0.0)
             else:
                 any_failed = True
+        elif "warp" in modules:
+            console.print(
+                "  [dim]Telegram (чаты, медиа и звонки) автоматически направлен через WARP без локального прокси.[/dim]")
 
         if "warp" in modules:
             wport = int(state.get("warp_socks_port") or 1080)
@@ -875,6 +890,11 @@ def run_settings_menu() -> str:
             state["enabled_modules"] = modules
             save_state(state)
             prepare_module_binaries(modules, force=False)
+            if "warp" in modules and WARP_CONFIG_FILE.exists():
+                cfg_path = write_singbox_config(load_state(), modules)
+                ok, msg = validate_singbox_config(cfg_path)
+                console.print(
+                    f"[{'green' if ok else 'red'}]Правила sing-box (вкл. Telegram) обновлены: {msg}[/{'green' if ok else 'red'}]")
 
         elif ch == "youtube":
             bundle = prepare_module_binaries(["youtube"], force=False)
@@ -932,6 +952,10 @@ def run_settings_menu() -> str:
                 if "telegram" not in (st.get("enabled_modules") or []):
                     st["enabled_modules"] = list(st.get("enabled_modules") or []) + ["telegram"]
                     save_state(st)
+                if "warp" in (st.get("enabled_modules") or []):
+                    write_singbox_config(st, st["enabled_modules"])
+                    console.print(
+                        "[cyan]Связка активна: чаты через tg-ws-proxy, UDP-звонки Telegram автоматически через WARP.[/cyan]")
                 run_ok, run_msg = ensure_tg_proxy_running(st)
                 console.print(f"[{'green' if run_ok else 'red'}]{run_msg}[/{'green' if run_ok else 'red'}]")
                 if run_ok:
@@ -1059,7 +1083,6 @@ def main() -> int:
         border_style="cyan",
     ))
 
-    # Стартовая проверка WARP без автоматического перезапуска (только оповещение)
     run_startup_warp_check()
 
     while True:
