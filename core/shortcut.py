@@ -11,7 +11,7 @@ from config.settings import APP_DIR, PROJECT_ROOT, ensure_app_dirs
 
 logger = logging.getLogger(__name__)
 
-SHORTCUT_NAME = "Zapret2YouTube.lnk"
+SHORTCUT_NAME = "Kalitka.lnk"
 
 
 def _get_shortcut_folders() -> dict[str, Path]:
@@ -137,7 +137,7 @@ def create_shortcuts() -> tuple[bool, list[str]]:
             f"$sc.Arguments = '{arguments.replace(chr(39), chr(39) * 2)}';"
             f"$sc.WorkingDirectory = '{working_dir.replace(chr(39), chr(39) * 2)}';"
             f"$sc.IconLocation = '{icon_loc.replace(chr(39), chr(39) * 2)}';"
-            "$sc.Description = 'Zapret2YouTube — запуск и диагностика комбайна';"
+            "$sc.Description = 'Kalitka — запуск и диагностика модулей';"
             "$sc.Save()"
         )
         try:

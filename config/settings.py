@@ -10,11 +10,11 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-APP_NAME = "yt-zapret2"
-SERVICE_NAME = "yt-zapret2"
-SERVICE_DISPLAY_NAME = "Zapret2YouTube Combine DPI Bypass"
+APP_NAME = "Kalitka"
+SERVICE_NAME = "Kalitka"
+SERVICE_DISPLAY_NAME = "Kalitka DPI Bypass"
 SERVICE_DESCRIPTION = "YouTube & Discord DPI bypass powered by bol-van/zapret2 (winws2)"
-AUTOSTART_TASK_NAME = "Zapret2YouTubeCombine"
+AUTOSTART_TASK_NAME = "KalitkaCombine"
 
 BUNDLE_REPO = "bol-van/zapret-win-bundle"
 BUNDLE_COMMIT_API = f"https://api.github.com/repos/{BUNDLE_REPO}/commits/master"
@@ -50,7 +50,7 @@ BUNDLE_DIR = APP_DIR / "bundle"
 RULESETS_DIR = APP_DIR / "rulesets"
 LOGS_DIR = APP_DIR / "logs"
 
-MAIN_LOG_FILE = LOGS_DIR / "yt-zapret2.log"
+MAIN_LOG_FILE = LOGS_DIR / "kalitka.log"
 WINWS2_DEBUG_LOG = LOGS_DIR / "winws2_debug.log"
 BLOCKCHECK_LOG_FILE = LOGS_DIR / "blockcheck2.log"
 TG_PROXY_LOG_FILE = LOGS_DIR / "tg_proxy.log"

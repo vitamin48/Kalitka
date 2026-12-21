@@ -64,7 +64,7 @@ def is_any_combine_running() -> bool:
     return any(pids for pids in st.values())
 
 
-def is_adapter_up(adapter_name: str = "z2yt-tun") -> bool:
+def is_adapter_up(adapter_name: str = "kalitka-tun") -> bool:
     escaped = adapter_name.replace("'", "''")
     try:
         res = subprocess.run(
@@ -111,9 +111,9 @@ def _flush_dns_cache() -> None:
 
 
 def is_warp_running() -> tuple[bool, bool, bool]:
-    """Return (usque_alive, singbox_alive, z2yt_tun_up)."""
+    """Return (usque_alive, singbox_alive, kalitka_tun_up)."""
     st = get_combine_status()
-    return bool(st.get("usque.exe")), bool(st.get("sing-box.exe")), is_adapter_up("z2yt-tun")
+    return bool(st.get("usque.exe")), bool(st.get("sing-box.exe")), is_adapter_up("kalitka-tun")
 
 
 def stop_warp_only() -> list[str]:
@@ -155,7 +155,6 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     if u_alive and sb_alive and tun_up:
         return True, "WARP (usque + sing-box TUN) уже запущен и работает."
 
-    # Clean partial/stale WARP processes before fresh start
     _stop_targets(("sing-box.exe", "usque.exe"))
     time.sleep(0.3)
     _flush_dns_cache()
@@ -179,12 +178,12 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
 
     for _ in range(16):
-        if is_adapter_up("z2yt-tun"):
+        if is_adapter_up("kalitka-tun"):
             time.sleep(0.5)
-            return True, "WARP (usque + sing-box z2yt-tun) успешно запущен."
+            return True, "WARP (usque + sing-box kalitka-tun) успешно запущен."
         time.sleep(0.25)
 
-    return False, "sing-box запущен, но интерфейс z2yt-tun не перешёл в состояние Up. Проверьте лог singbox.log."
+    return False, "sing-box запущен, но интерфейс kalitka-tun не перешёл в состояние Up. Проверьте лог singbox.log."
 
 
 def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
@@ -210,7 +209,7 @@ def is_autostart_installed() -> bool:
 
 def remove_combine_autostart() -> str:
     if not is_autostart_installed():
-        return "Задача автозапуска комбайна не была установлена."
+        return "Задача автозапуска Kalitka не была установлена."
     res = subprocess.run(
         ["schtasks.exe", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"],
         capture_output=True,
@@ -398,8 +397,8 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
     status = get_combine_status()
     started = [name for name, pids in status.items() if pids]
     if started:
-        return True, f"Комбайн перезапущен ({', '.join(started)})."
-    return False, "Не удалось запустить процессы комбайна. Проверьте логи диагностики."
+        return True, f"Kalitka перезапущена ({', '.join(started)})."
+    return False, "Не удалось запустить процессы Kalitka. Проверьте логи диагностики."
 
 
 def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[str]) -> list[subprocess.Popen]:

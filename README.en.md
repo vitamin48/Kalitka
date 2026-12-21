@@ -1,34 +1,39 @@
 [🇷🇺 Русский](README.md) | [🇬🇧 English](README.en.md)
 
-# 🚀 Zapret2YouTube Combine
+# Kalitka
 
-A unified modular internet quality improvement system for **Windows 10/11**: toggle only the modules you need with interactive checkboxes, and the launcher downloads, tunes, verifies, and orchestrates them automatically.
+#### Unified modular toolkit for improving internet quality on **Windows 10/11**
+
+The goal of this project is to take a non-technical user by the hand and make improving their connection quality as simple as possible.
 
 ---
 
-## ⚡ Quick Start (One-Line Command)
-
-Open **PowerShell** and run:
-
+## ⚡ Quick Start:
+1. Open Windows PowerShell (Win + X → PowerShell (Terminal))
+2. Paste and run:
 ```powershell
-irm https://raw.githubusercontent.com/vitamin48/Zapret2YouTube/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/vitamin48/Kalitka/main/install.ps1 | iex
 ```
+3. Choose Automatic mode, select the modules you need, and keep pressing: Continue, Continue, Continue...
+
+P.S. Advanced users have access to fine-grained settings
 
 ---
 
-## Available Modules (Checkbox Selection)
+## Available Modules
+* **`[ ]` YouTube** — helps videos open and stream smoothly without buffering or stalling. Automatically tunes optimal connection parameters under the hood and verifies real download speed (`Zapret 2`).
+* **`[ ]` Discord** — helps stabilize chat, images, and voice connectivity. Runs together with the YouTube module inside a single process.
+* **`[ ]` Telegram** — speeds up delivery of messages, channels, and media files over a local protected channel (`tg-ws-proxy-rs`, `127.0.0.1:1443`). *Note: voice and video calls do not pass through this mode — the WARP module is required for them.*
+* **`[ ]` Cloudflare WARP** — an additional protected route for problematic websites and services that do not open reliably directly. Works without installing the official client (`usque` + `sing-box`), automatically selects the best endpoint, and saves backup options for quick switching. You can edit your custom list of websites in `domains_warp.txt`.
 
-* **`[ ]` 1. YouTube** — `Zapret 2` (`winws2.exe`) with deep `googlevideo.com` speed testing (`yt-dlp` + `Deno`), catalog benchmark, `blockcheck2`, and Lua `circular` orchestrator.
-* **`[ ]` 2. Discord** — `Zapret 2` (`winws2.exe`, merged with YouTube inside a **single** `winws2.exe` process via `--new` for TCP + UDP STUN/Media).
-* **`[ ]` 3. Telegram** — `tg-ws-proxy-rs` (local MTProto → WebSocket bridge at `127.0.0.1:1443`). *Note: voice/video calls require WARP/VPN.*
-* **`[ ]` 4. Cloudflare WARP** — headless `usque` (MASQUE HTTP/3 with **free registration via `winws2.exe`** and SNI auto-tuning) + **`sing-box` (single TUN)** routing `config/domains_warp.txt` and selectable binary `.srs` `geosite` rule-sets.
+**Nothing extra is installed:**
+* If you select **Telegram only**, all other components are not downloaded or launched at all.
+* If you enable **WARP** together with **YouTube** and/or **Discord**, traffic routes are split automatically: regular Russian websites, banks, and your local network go directly, YouTube and Discord use their optimizer, and problematic resources go through WARP.
 
-**Smart Dependency Handling:**
-* Selecting **Telegram only** skips downloading `zapret-win-bundle`, `Deno`, `usque`, and `sing-box`.
-* Selecting **WARP** alongside **YouTube/Discord** automatically configures `sing-box` to route private IPs, `.ru` TLDs, and Zapret-managed YouTube/Discord directly (letting `winws2.exe` handle them), while routing selected blocked domains and `.srs` rule-sets through `usque`.
-
-## Highlights
-* **DNS Hijacking Detection** with automatic encrypted **DoH** configuration on Windows 11.
-* **Windows Security Checks** (Smart App Control + Defender exclusion prompt prior to bundle download).
-* **Ordered Hidden Autostart** via a single elevated Task Scheduler entry (`winws2` → `tg-ws-proxy` → `usque` → `sing-box`).
-* Desktop & Start Menu shortcuts, live **Diagnostics** (`[3]`), and clean **Complete Uninstall** (processes, task, `WinDivert`, Defender exclusion, shortcuts, and all files).
+## Technical Features
+* **Manual WARP control (`Start / Stop / Restart`):** stop only WARP at any time (flushing the `FakeIP` cache) without affecting YouTube/Discord/Telegram, so you can turn on a third-party VPN without conflicts and bring WARP back afterward.
+* **Startup WARP check** (notification only, with no unexpected automatic restarts).
+* **DNS spoofing detector** with automatic encrypted **DoH** configuration (Windows 11).
+* **Windows security checks:** monitors **Smart App Control** and offers to add `%LOCALAPPDATA%\Kalitka` to Windows Defender exclusions before downloading `zapret-win-bundle`.
+* **Unified hidden autostart** (`KalitkaCombine` Task Scheduler entry with the proper startup order: `winws2` → `tg-ws-proxy` → `usque` → `sing-box`).
+* **Shortcuts** (`Kalitka.lnk` on the Desktop and in the Start Menu using a hybrid `launcher.ps1` saved as UTF-8 with BOM), **Diagnostics**, and **Complete Uninstall** of all processes, scheduled task, `WinDivert` driver, Defender exclusion, shortcuts, and files.

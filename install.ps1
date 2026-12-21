@@ -15,7 +15,7 @@ trap {
 
 # === НАСТРОЙКИ РЕПОЗИТОРИЯ ===
 $RepoOwner = "vitamin48"
-$RepoName  = "Zapret2YouTube"
+$RepoName  = "Kalitka"
 $Branch    = "main"
 # =============================
 
@@ -26,7 +26,7 @@ $RepoZipUrl    = "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/$Br
 $PythonEmbedUrl = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
 $GetPipUrl      = "https://bootstrap.pypa.io/get-pip.py"
 
-$AppDir        = Join-Path $env:LOCALAPPDATA "yt-zapret2"
+$AppDir        = Join-Path $env:LOCALAPPDATA "Kalitka"
 $TmpBase       = Join-Path $AppDir "_tmp"
 $PyDir         = Join-Path $AppDir "py"
 $PyExe         = Join-Path $PyDir "python.exe"
@@ -44,7 +44,7 @@ function Download-FileWithProgress {
     )
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.AllowAutoRedirect = $true
-    $req.UserAgent = "Zapret2YouTube-Bootstrap"
+    $req.UserAgent = "Kalitka-Bootstrap"
     $req.Timeout = 20000
     $req.ReadWriteTimeout = 20000
 
@@ -172,7 +172,7 @@ $currentCommit = if (Test-Path $AppCommitFile) { (Get-Content $AppCommitFile -Ra
 $latestCommit = ""
 $githubReachable = $true
 try {
-    $commitInfo = Invoke-RestMethod -Uri $RepoCommitApi -Headers @{ "User-Agent" = "Zapret2YouTube-Bootstrap" } -TimeoutSec 4
+    $commitInfo = Invoke-RestMethod -Uri $RepoCommitApi -Headers @{ "User-Agent" = "Kalitka-Bootstrap" } -TimeoutSec 4
     $latestCommit = [string]$commitInfo.sha
 } catch {
     $githubReachable = $false
@@ -188,7 +188,7 @@ $needAppUpdate = (-not $hasCompleteLocal) -or ($githubReachable -and $latestComm
 
 if ($needAppUpdate) {
     New-Item -ItemType Directory -Path $TmpBase -Force | Out-Null
-    $repoZip = Join-Path $TmpBase "yt-zapret2-repo.zip"
+    $repoZip = Join-Path $TmpBase "kalitka-repo.zip"
     $repoExtract = Join-Path $TmpBase "repo_ex"
     if (Test-Path $repoExtract) { Remove-Item $repoExtract -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path $BackupDir)   { Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue }

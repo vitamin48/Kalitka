@@ -230,7 +230,7 @@ def check_and_update_bundle(
         with httpx.Client(
                 timeout=10.0,
                 trust_env=False,
-                headers={"User-Agent": "yt-zapret2-updater"},
+                headers={"User-Agent": "kalitka-updater"},
                 follow_redirects=True,
         ) as client:
             resp = client.get(BUNDLE_COMMIT_API)
@@ -307,7 +307,7 @@ def _update_github_zip_exe(
         with httpx.Client(
                 timeout=10.0,
                 trust_env=False,
-                headers={"User-Agent": "yt-zapret2-combine-updater"},
+                headers={"User-Agent": "kalitka-updater"},
                 follow_redirects=True,
         ) as client:
             resp = client.get(api_url)

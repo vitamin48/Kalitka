@@ -41,7 +41,6 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
     warp_socks_port = int(state.get("warp_socks_port") or 1080)
     selected_geosites = list(state.get("warp_geosites") or [])
 
-    # Avoid double-routing YouTube/Discord into WARP if Zapret2 owns them
     if "youtube" in enabled_modules and "youtube" in selected_geosites:
         selected_geosites.remove("youtube")
     if "discord" in enabled_modules and "discord" in selected_geosites:
@@ -123,7 +122,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
             {
                 "type": "tun",
                 "tag": "tun-in",
-                "interface_name": "z2yt-tun",
+                "interface_name": "kalitka-tun",
                 "address": ["172.19.0.1/30"],
                 "auto_route": True,
                 "strict_route": False,

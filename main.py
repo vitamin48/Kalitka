@@ -42,7 +42,6 @@ from core.orchestrator import (
     is_any_combine_running,
     is_autostart_installed,
     is_warp_running,
-    restart_combine_in_background,
     restart_warp_only,
     start_combine_foreground,
     start_warp_only,
@@ -114,7 +113,7 @@ def _needs_winws2(modules: list[str]) -> bool:
 
 def select_modules_menu(current: list[str]) -> list[str]:
     return checkbox_menu(
-        title="ВЫБОР МОДУЛЕЙ КОМБАЙНА",
+        title="ВЫБОР МОДУЛЕЙ KALITKA",
         options=MODULE_META,
         default_selected=current or ["youtube"],
         console=console,
@@ -341,7 +340,7 @@ def run_startup_warp_check() -> None:
         warp_ok, colo, loc, _ = check_warp_via_socks(warp_port, measure_speed=False)
         if warp_ok:
             console.print(
-                f"[green][OK] Автопроверка WARP: работает штатно (узел {colo}, {loc}, z2yt-tun активен).[/green]")
+                f"[green][OK] Автопроверка WARP: работает штатно (узел {colo}, {loc}, kalitka-tun активен).[/green]")
             return
 
     console.print(
@@ -360,7 +359,7 @@ def handle_warp_control_menu() -> None:
         cur_sni = str(state.get("warp_sni") or "?")
 
         if u_alive and sb_alive and tun_up:
-            status_line = f"[green]РАБОТАЕТ[/green] (SNI: {cur_sni}, z2yt-tun Up)"
+            status_line = f"[green]РАБОТАЕТ[/green] (SNI: {cur_sni}, kalitka-tun Up)"
         elif u_alive or sb_alive or tun_up:
             status_line = f"[yellow]ЧАСТИЧНО / СБОЙ[/yellow] (usque={u_alive}, sing-box={sb_alive}, tun={tun_up})"
         else:
@@ -426,12 +425,12 @@ def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str
         link = get_tg_proxy_link(int(state.get("tg_port") or 1443), str(state.get("tg_secret") or ""))
         offer_open_tg_link(link, console, delay_sec=1.5)
 
-    console.print("[dim]Комбайн работает. Для остановки всех модулей нажмите Ctrl+C.[/dim]")
+    console.print("[dim]Kalitka работает. Для остановки всех модулей нажмите Ctrl+C.[/dim]")
     try:
         while any(p.poll() is None for p in procs):
             time.sleep(0.6)
     except KeyboardInterrupt:
-        console.print("\n[yellow]Останавливаю все модули комбайна...[/yellow]")
+        console.print("\n[yellow]Останавливаю все модули Kalitka...[/yellow]")
     finally:
         stop_all_combine_processes()
         console.print("[green][OK] Все модули остановлены.[/green]")
@@ -449,15 +448,15 @@ def _ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
         console.print(Panel(
             f"[bold green]ВСЁ УСПЕШНО НАСТРОЕНО И ЗАПУЩЕНО В ФОНЕ![/bold green]\n"
             f"Активные модули: [cyan]{', '.join(modules)}[/cyan]\n"
-            "Программу можно смело закрывать — обход работает прямо сейчас\n"
-            "и будет запускаться автоматически после каждой перезагрузки ПК."
+            "Программу можно смело закрывать — модули работают прямо сейчас\n"
+            "и будут запускаться автоматически после каждой перезагрузки ПК."
             + warp_tip,
             border_style="green",
         ))
-        exit_label = "Выйти (программа закроется, обход ПРОДОЛЖИТ работать в фоне)"
+        exit_label = "Выйти (программа закроется, модули ПРОДОЛЖАТ работать в фоне)"
     else:
         console.print("\n[dim]Разовый запуск остановлен — фоновая служба не установлена.[/dim]")
-        exit_label = "Выйти (обход сейчас остановлен)"
+        exit_label = "Выйти (модули сейчас остановлены)"
 
     return select_menu(
         title="ЧТО ДЕЛАЕМ ДАЛЬШЕ?",
@@ -475,7 +474,7 @@ def _ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
 
 def run_automatic_wizard() -> str:
     console.print("\n" + "=" * 68)
-    console.print("[bold cyan]АВТОМАТИЧЕСКАЯ НАСТРОЙКА КОМБАЙНА (ПОШАГОВО)[/bold cyan]")
+    console.print("[bold cyan]АВТОМАТИЧЕСКАЯ НАСТРОЙКА KALITKA (ПОШАГОВО)[/bold cyan]")
     console.print("=" * 68)
 
     state = load_state()
@@ -586,7 +585,7 @@ def run_automatic_wizard() -> str:
     console.print(f"[bold green]Выбранные модули настроены: {', '.join(modules)}[/bold green]")
     console.print("=" * 68)
 
-    if confirm_menu("Создать ярлык Zapret2YouTube на Рабочем столе и в меню «Пуск»?", default=True, console=console):
+    if confirm_menu("Создать ярлык Kalitka на Рабочем столе и в меню «Пуск»?", default=True, console=console):
         sc_ok, sc_msgs = create_shortcuts()
         for m in sc_msgs:
             console.print(f"  [{'green' if sc_ok else 'yellow'}]{m}[/{'green' if sc_ok else 'yellow'}]")
@@ -637,7 +636,7 @@ def _apply_warp_sni_change_to_running(modules: list[str]) -> None:
 def run_diagnostics_wizard() -> str:
     while True:
         console.print("\n" + "=" * 68)
-        console.print("[bold cyan]ДИАГНОСТИКА КОМБАЙНА И СЕТИ[/bold cyan]")
+        console.print("[bold cyan]ДИАГНОСТИКА KALITKA И СЕТИ[/bold cyan]")
         console.print("=" * 68)
 
         state = load_state()
@@ -694,8 +693,8 @@ def run_diagnostics_wizard() -> str:
             cur_sni = str(state.get("warp_sni") or "?")
             top3 = list(state.get("warp_top_snis") or [])
             top_txt = ", ".join(str(x.get("sni")) for x in top3) if top3 else "нет"
-            tun_txt = "[green]Up[/green]" if is_adapter_up("z2yt-tun") else "[red]Down[/red]"
-            console.print(f"  [dim]WARP SNI: {cur_sni} | Топ-3: {top_txt} | Адаптер z2yt-tun:[/dim] {tun_txt}")
+            tun_txt = "[green]Up[/green]" if is_adapter_up("kalitka-tun") else "[red]Down[/red]"
+            console.print(f"  [dim]WARP SNI: {cur_sni} | Топ-3: {top_txt} | Адаптер kalitka-tun:[/dim] {tun_txt}")
             wok, colo, loc, mbps = check_warp_via_socks(wport, measure_speed=True)
             if wok:
                 console.print(
@@ -848,7 +847,7 @@ def run_settings_menu() -> str:
         )
 
         ch = select_menu(
-            title="НАСТРОЙКИ КОМБАЙНА",
+            title="НАСТРОЙКИ KALITKA",
             options=[
                 ("modules", "Изменить набор модулей (YouTube / Discord / Telegram / WARP)"),
                 ("youtube", "Подобрать стратегию YouTube (каталог / blockcheck2 / circular)"),
@@ -856,7 +855,7 @@ def run_settings_menu() -> str:
                 ("warp", "Настройки Cloudflare WARP (Топ-3 SNI / geosite / domains_warp.txt)"),
                 ("run", "Запустить все выбранные модули сейчас (в этом окне)"),
                 ("autostart", "Установить / перезапустить автозапуск после перезагрузки"),
-                ("stop", "Остановить все фоновые процессы комбайна"),
+                ("stop", "Остановить все фоновые процессы Kalitka"),
                 ("security", "Защита Windows (Smart App Control / исключения Защитника)"),
                 ("shortcuts", "Ярлыки (Рабочий стол + меню «Пуск»)"),
                 ("update", "Принудительно обновить все выбранные движки и .srs списки"),
@@ -967,7 +966,7 @@ def run_settings_menu() -> str:
                 for ln in stopped:
                     console.print(f"  [cyan]• {ln}[/cyan]")
             else:
-                console.print("[dim]Фоновые процессы комбайна не запущены.[/dim]")
+                console.print("[dim]Фоновые процессы Kalitka не запущены.[/dim]")
             console.print("[green][OK] Готово.[/green]")
 
         elif ch == "security":
@@ -1020,7 +1019,7 @@ def run_settings_menu() -> str:
                 download_selected_rulesets(state.get("warp_geosites") or ["russia_inside"], force=True, console=console)
 
         elif ch == "uninstall":
-            if confirm_menu("Точно полностью удалить комбайн, автозапуск, WinDivert, ярлыки и все файлы?",
+            if confirm_menu("Точно полностью удалить Kalitka, автозапуск, WinDivert, ярлыки и все файлы?",
                             default=False, console=console):
                 ok, lines = complete_uninstall()
                 for ln in lines:
@@ -1034,7 +1033,7 @@ def run_settings_menu() -> str:
             return "home"
 
         elif ch == "exit":
-            if confirm_menu("Вы действительно хотите закрыть Zapret2YouTube?", default=True, console=console):
+            if confirm_menu("Вы действительно хотите закрыть Kalitka?", default=True, console=console):
                 return "exit"
 
 
@@ -1044,7 +1043,7 @@ def main() -> int:
         return 1
 
     if not is_admin():
-        console.print("[yellow]Для работы комбайна требуются права администратора (UAC).[/yellow]")
+        console.print("[yellow]Для работы Kalitka требуются права администратора (UAC).[/yellow]")
         if confirm_menu("Перезапустить от имени администратора?", default=True, console=console):
             if relaunch_as_admin():
                 return 0
@@ -1055,7 +1054,7 @@ def main() -> int:
 
     console.clear()
     console.print(Panel.fit(
-        "[bold cyan]Zapret2YouTube Combine[/bold cyan]\n"
+        "[bold cyan]Kalitka[/bold cyan]\n"
         "Единый комбайн: YouTube + Discord + Telegram + Cloudflare WARP (sing-box)",
         border_style="cyan",
     ))
@@ -1101,7 +1100,7 @@ def main() -> int:
         )
 
         if mode == "exit":
-            if confirm_menu("Вы действительно хотите закрыть Zapret2YouTube?", default=True, console=console):
+            if confirm_menu("Вы действительно хотите закрыть Kalitka?", default=True, console=console):
                 shutdown_logging()
                 return 0
             continue
@@ -1117,7 +1116,7 @@ def main() -> int:
                     shutdown_logging()
                     return 0
             elif nxt == "exit":
-                if confirm_menu("Вы действительно хотите закрыть Zapret2YouTube?", default=True, console=console):
+                if confirm_menu("Вы действительно хотите закрыть Kalitka?", default=True, console=console):
                     shutdown_logging()
                     return 0
 
@@ -1135,7 +1134,7 @@ def main() -> int:
                         shutdown_logging()
                         return 0
                 elif nxt2 == "exit":
-                    if confirm_menu("Вы действительно хотите закрыть Zapret2YouTube?", default=True, console=console):
+                    if confirm_menu("Вы действительно хотите закрыть Kalitka?", default=True, console=console):
                         shutdown_logging()
                         return 0
             elif nxt == "settings":

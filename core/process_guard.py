@@ -87,8 +87,8 @@ def _is_inside_app_dir(exe_path: str) -> bool:
         return False
 
 
-def get_active_foreign_tun_adapters(own_adapter_name: str = "z2yt-tun") -> list[tuple[str, str]]:
-    """Detect any currently UP foreign VPN/TUN network adapter (ignoring our own z2yt-tun)."""
+def get_active_foreign_tun_adapters(own_adapter_name: str = "kalitka-tun") -> list[tuple[str, str]]:
+    """Detect any currently UP foreign VPN/TUN network adapter (ignoring our own kalitka-tun)."""
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
         "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
