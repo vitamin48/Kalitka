@@ -7,6 +7,7 @@ import subprocess
 from rich.console import Console
 
 from config.settings import RUNTIME_DOMAINS_WARP, save_state
+from core.report_builder import is_telegram_running
 from core.ui_widgets import checkbox_menu
 from core.updater import load_geosite_catalog
 
@@ -17,6 +18,8 @@ console = Console()
 CHANNEL_HANDLE = "@kalitka_one"
 CHANNEL_URL = "https://t.me/kalitka_one"
 CHANNEL_DIRECT_URL = "https://t.me/kalitka_one?direct"
+CHANNEL_TG_URI = "tg://resolve?domain=kalitka_one"
+CHANNEL_DIRECT_TG_URI = "tg://resolve?domain=kalitka_one&direct"
 
 MODULE_META = [
     ("youtube", "YouTube (Zapret 2 / winws2.exe)"),
@@ -40,14 +43,24 @@ def open_url_safe(url: str) -> None:
             logger.warning("Failed to open URL %s: %s", url, exc)
 
 
+def open_channel(direct: bool = False) -> None:
+    """Open @kalitka_one channel (or its direct chat) directly inside Telegram app if running."""
+    if is_telegram_running():
+        url = CHANNEL_DIRECT_TG_URI if direct else CHANNEL_TG_URI
+    else:
+        url = CHANNEL_DIRECT_URL if direct else CHANNEL_URL
+    open_url_safe(url)
+
+
 def select_modules_menu(current: list[str]) -> list[str]:
     return checkbox_menu(
-        title="ВЫБОР МОДУЛЕЙ KALITKA",
+        title="Выберите нужные модули Kalitka:",
         options=MODULE_META,
-        default_selected=current or ["youtube"],
+        default_selected=current,
         console=console,
-        subtitle="Стрелки ↑/↓ — выбор, Пробел — отметить, Enter — подтвердить.",
+        subtitle="Стрелки ↑/↓ — перемещение, Пробел — отметить, Enter — подтвердить.",
         require_one=True,
+        box_title="МЕНЮ",
     )
 
 
@@ -66,12 +79,13 @@ def select_warp_geosites_menu(current: list[str], enabled_modules: list[str]) ->
         options.append((cid, label))
 
     return checkbox_menu(
-        title="РАСШИРЕННЫЕ GEOSITE-СПИСКИ ДЛЯ WARP",
+        title="Расширенные geosite-списки для WARP:",
         options=options,
         default_selected=current,
         console=console,
         subtitle=f"Свой список доменов всегда читается из {RUNTIME_DOMAINS_WARP}",
         require_one=False,
+        box_title="НАСТРОЙКИ",
     )
 
 

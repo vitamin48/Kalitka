@@ -78,8 +78,8 @@ DEFAULT_STATE: dict[str, Any] = {
     "singbox_version": "",
     "strategies_version": "",
     "remote_config_base_url": "",
-    # Selected combine modules: youtube, discord, telegram, warp
-    "enabled_modules": ["youtube"],
+    # Selected combine modules: youtube, discord, telegram, warp (all unchecked by default)
+    "enabled_modules": [],
     # YouTube (Zapret2)
     "selected_strategy_id": "",
     "selected_strategy_name": "",

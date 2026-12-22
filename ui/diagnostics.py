@@ -15,12 +15,19 @@ from core.orchestrator import (
 from core.process_guard import get_active_foreign_tun_adapters
 from core.report_builder import build_diagnostic_report, is_telegram_running
 from core.security_check import get_security_status
-from core.ui_widgets import confirm_menu, offer_open_tg_link, pause_enter, select_menu
+from core.ui_widgets import confirm_menu, pause_enter, select_menu
 from modules.discord import check_discord_reachable
 from modules.telegram import check_tg_proxy_alive, get_tg_proxy_link
 from modules.warp import check_warp_via_socks, pick_best_warp_profile, switch_warp_sni_from_top
 from ui.preflight import ensure_dns_ready, ensure_no_vpn_conflicts
-from ui.shared import CHANNEL_DIRECT_URL, CHANNEL_HANDLE, CHANNEL_URL, console, open_url_safe
+from ui.shared import (
+    CHANNEL_DIRECT_TG_URI,
+    CHANNEL_DIRECT_URL,
+    CHANNEL_HANDLE,
+    CHANNEL_URL,
+    console,
+    open_channel,
+)
 from ui.warp_ui import apply_warp_sni_change_to_running, handle_warp_control_menu
 
 
@@ -36,20 +43,27 @@ def handle_create_diagnostic_report() -> None:
         "Файл [bold]warp_config.json[/bold] (приватный ключ) в архив НЕ включён.\n\n"
         f"Отправьте файл в личку канала: [bold yellow]{CHANNEL_DIRECT_URL}[/bold yellow]\n"
         f"Новости и обновления проекта: [bold cyan]{CHANNEL_URL}[/bold cyan] ({CHANNEL_HANDLE})",
-        title="[bold green]Отчёт готов к отправке[/bold green]",
+        title="[dim]ОТЧЁТ ГОТОВ[/dim]",
         border_style="green",
     ))
 
     if is_telegram_running():
-        if confirm_menu(f"Telegram запущен. Открыть чат {CHANNEL_DIRECT_URL} для отправки архива?", default=True,
-                        console=console):
-            open_url_safe(CHANNEL_DIRECT_URL)
+        if confirm_menu(
+                f"Telegram запущен. Открыть чат {CHANNEL_HANDLE} прямо в приложении для отправки архива?",
+                default=True,
+                console=console,
+                subtitle=f"Откроется внутри Telegram ({CHANNEL_DIRECT_TG_URI})",
+        ):
+            open_channel(direct=True)
     else:
         console.print(
             f"[dim]Запустите Telegram и перетащите файл {zip_path.name} с Рабочего стола в {CHANNEL_DIRECT_URL}[/dim]")
-        if confirm_menu(f"Всё равно открыть ссылку {CHANNEL_DIRECT_URL} (или канал {CHANNEL_HANDLE})?", default=False,
-                        console=console):
-            open_url_safe(CHANNEL_DIRECT_URL)
+        if confirm_menu(
+                f"Открыть ссылку для отправки ({CHANNEL_DIRECT_URL}) сейчас?",
+                default=False,
+                console=console,
+        ):
+            open_channel(direct=True)
 
 
 def run_startup_warp_check() -> None:
@@ -84,9 +98,9 @@ def run_diagnostics_wizard() -> str:
         console.print("=" * 68)
 
         state = load_state()
-        modules = list(state.get("enabled_modules") or ["youtube"])
+        modules = list(state.get("enabled_modules") or [])
         running = get_combine_status()
-        console.print(f"  Активные модули в конфиге : [cyan]{', '.join(modules)}[/cyan]")
+        console.print(f"  Активные модули в конфиге : [cyan]{', '.join(modules) if modules else 'не выбраны'}[/cyan]")
         console.print(
             f"  Автозапуск (Планировщик)  : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
         for bname, pids in running.items():
@@ -127,11 +141,10 @@ def run_diagnostics_wizard() -> str:
             link = get_tg_proxy_link(port, str(state.get("tg_secret") or ""))
             console.print(
                 f"  [{'green' if alive else 'yellow'}][{'OK' if alive else 'STOP'}][/{'green' if alive else 'yellow'}] Telegram WS proxy 127.0.0.1:{port}")
+            console.print(f"  [dim]Ссылка прокси: {link}[/dim]")
             if "warp" in modules:
                 console.print("  [dim]Звонки Telegram (UDP) автоматически маршрутизируются через WARP.[/dim]")
-            if alive:
-                offer_open_tg_link(link, console, delay_sec=0.0)
-            else:
+            if not alive:
                 any_failed = True
         elif "warp" in modules:
             console.print(
@@ -152,12 +165,14 @@ def run_diagnostics_wizard() -> str:
                 console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
                 any_failed = True
 
-        opts: list[tuple[str, str]] = [("report", "Собрать обезличенный отчёт (.zip) и отправить разработчику")]
+        opts: list[tuple[str, str]] = [("report", "Собрать обезличенный отчёт (.zip) для разработчика")]
         if "warp" in modules:
             opts.append(("warp_ctrl", "WARP (Запуск / Остановка / Перезапуск)"))
             if state.get("warp_top_snis"):
                 opts.append(("switch_sni", "Быстро переключить SNI WARP из сохранённых (топ-3)"))
             opts.append(("repick_warp", "Переподбрать SNI WARP заново (полный замер)"))
+
+        opts.append(("open_channel", f"Открыть Telegram-канал {CHANNEL_HANDLE}"))
 
         if any_failed:
             opts.extend([
@@ -166,12 +181,13 @@ def run_diagnostics_wizard() -> str:
                 ("home", "Вернуться в стартовое меню"),
             ])
             nxt = select_menu(
-                title="ОБНАРУЖЕНЫ ПРОБЛЕМЫ — КАК ПРОДОЛЖИТЬ?",
+                title="Обнаружены проблемы. Выберите дальнейшее действие:",
                 options=opts,
                 default_index=0,
                 console=console,
                 allow_esc=True,
                 esc_value="home",
+                box_title="ДИАГНОСТИКА",
             )
         else:
             console.print("\n[bold green][OK] Все активные проверки пройдены![/bold green]")
@@ -180,17 +196,21 @@ def run_diagnostics_wizard() -> str:
                 ("settings", "Открыть Настройки"),
             ])
             nxt = select_menu(
-                title="ДЕЙСТВИЕ ПОСЛЕ ДИАГНОСТИКИ",
+                title="Выберите действие после диагностики:",
                 options=opts,
                 default_index=len(opts) - 2,
                 console=console,
                 allow_esc=True,
                 esc_value="home",
+                box_title="ДИАГНОСТИКА",
             )
 
         if nxt == "report":
             handle_create_diagnostic_report()
             pause_enter(console, "Нажмите Enter для возврата...")
+            continue
+        if nxt == "open_channel":
+            open_channel(direct=False)
             continue
         if nxt == "warp_ctrl":
             handle_warp_control_menu()

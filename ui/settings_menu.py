@@ -32,7 +32,13 @@ from ui.preflight import (
     ensure_no_vpn_conflicts,
     prepare_module_binaries,
 )
-from ui.shared import console, save_youtube_strategy_state, select_modules_menu
+from ui.shared import (
+    CHANNEL_HANDLE,
+    console,
+    open_channel,
+    save_youtube_strategy_state,
+    select_modules_menu,
+)
 from ui.warp_ui import handle_warp_settings_submenu
 from ui.wizard import run_foreground_combine
 
@@ -41,14 +47,15 @@ def run_settings_menu() -> str:
     """Unified arrow-key Settings menu. Returns 'home' or 'exit'."""
     while True:
         state = load_state()
-        modules = list(state.get("enabled_modules") or ["youtube"])
+        modules = list(state.get("enabled_modules") or [])
         sec = get_security_status()
         running = get_combine_status()
         active_bins = [k for k, v in running.items() if v]
 
         sac_color = "red" if sec.sac_blocking else "green"
+        mod_label = ", ".join(modules) if modules else "не выбраны"
         status_text = (
-            f"Модули: [cyan]{', '.join(modules)}[/cyan] | "
+            f"Модули: [cyan]{mod_label}[/cyan] | "
             f"Работают: [green]{', '.join(active_bins) if active_bins else 'нет'}[/green]\n"
             f"Автозапуск: {'[green]Да[/green]' if is_autostart_installed() else '[dim]Нет[/dim]'} | "
             f"Ярлыки: {'[green]Да[/green]' if has_shortcuts() else '[dim]Нет[/dim]'} | "
@@ -57,7 +64,7 @@ def run_settings_menu() -> str:
         )
 
         ch = select_menu(
-            title="НАСТРОЙКИ KALITKA",
+            title="Управление модулями, стратегиями и службами:",
             options=[
                 ("modules", "Изменить набор модулей (YouTube / Discord / Telegram / WARP)"),
                 ("youtube", "Подобрать стратегию YouTube (каталог / blockcheck2 / circular)"),
@@ -67,6 +74,7 @@ def run_settings_menu() -> str:
                 ("autostart", "Установить / перезапустить автозапуск после перезагрузки"),
                 ("stop", "Остановить все фоновые процессы Kalitka"),
                 ("report", "Собрать обезличенный отчёт (.zip) для разработчика"),
+                ("open_channel", f"Открыть Telegram-канал {CHANNEL_HANDLE}"),
                 ("security", "Защита Windows (Smart App Control / исключения Защитника)"),
                 ("shortcuts", "Ярлыки (Рабочий стол + меню «Пуск»)"),
                 ("update", "Принудительно обновить все выбранные движки и .srs списки"),
@@ -79,6 +87,7 @@ def run_settings_menu() -> str:
             subtitle=status_text,
             allow_esc=True,
             esc_value="home",
+            box_title="НАСТРОЙКИ",
         )
 
         if ch == "modules":
@@ -98,7 +107,7 @@ def run_settings_menu() -> str:
                                                                                         interactive_kill=True) or not ensure_dns_ready():
                 continue
             sub = select_menu(
-                title="МЕТОД ПОДБОРА YOUTUBE",
+                title="Выберите метод подбора YouTube:",
                 options=[
                     ("catalog", "Каталог проверенных стратегий (12 шт., глубокий тест скорости)"),
                     ("blockcheck", "Официальный blockcheck2 (глубокий анализ канала, 2–6 мин)"),
@@ -109,6 +118,7 @@ def run_settings_menu() -> str:
                 console=console,
                 allow_esc=True,
                 esc_value="back",
+                box_title="НАСТРОЙКИ",
             )
             if sub == "catalog":
                 winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console)
@@ -130,7 +140,8 @@ def run_settings_menu() -> str:
                         strategy_id="blockcheck2",
                         strategy_name=f"blockcheck2: {' '.join(tcp_args)}",
                         tcp_args=tcp_args,
-                        udp_args=["--payload=quic_initial", "--lua-desync=fake:blob=fake_default_quic:repeats=6"],
+                        udp_args=["--payload=quic_initial",
+                                  "--lua-desync=fake:blob=fake_default_quic:repeats=6"],
                         raw_args=[],
                         speed_mbps=res.googlevideo_speed_mbps if res else 0.0,
                     )
@@ -175,10 +186,16 @@ def run_settings_menu() -> str:
             handle_warp_settings_submenu(modules)
 
         elif ch == "run":
+            if not modules:
+                console.print("[yellow]Модули не выбраны — сначала отметьте их в «Изменить набор модулей».[/yellow]")
+                continue
             bundle = prepare_module_binaries(modules, force=False)
             run_foreground_combine(bundle, modules)
 
         elif ch == "autostart":
+            if not modules:
+                console.print("[yellow]Модули не выбраны — сначала отметьте их в «Изменить набор модулей».[/yellow]")
+                continue
             bundle = prepare_module_binaries(modules, force=False)
             ok, msg = install_combine_autostart(bundle, modules)
             console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
@@ -199,9 +216,12 @@ def run_settings_menu() -> str:
         elif ch == "report":
             handle_create_diagnostic_report()
 
+        elif ch == "open_channel":
+            open_channel(direct=False)
+
         elif ch == "security":
             sub = select_menu(
-                title="ЗАЩИТА WINDOWS",
+                title="Параметры защиты Windows:",
                 options=[
                     ("sac", "Открыть настройки Smart App Control (Безопасность Windows)"),
                     ("excl", f"Добавить {APP_DIR} в исключения Защитника Windows"),
@@ -211,6 +231,7 @@ def run_settings_menu() -> str:
                 console=console,
                 allow_esc=True,
                 esc_value="back",
+                box_title="НАСТРОЙКИ",
             )
             if sub == "sac":
                 open_smart_app_control_settings()
@@ -220,7 +241,7 @@ def run_settings_menu() -> str:
 
         elif ch == "shortcuts":
             sub = select_menu(
-                title="ЯРЛЫКИ ЗАПУСКА",
+                title="Управление ярлыками запуска:",
                 options=[
                     ("create", "Создать / обновить ярлыки (Рабочий стол + меню «Пуск»)"),
                     ("remove", "Удалить ярлыки"),
@@ -230,6 +251,7 @@ def run_settings_menu() -> str:
                 console=console,
                 allow_esc=True,
                 esc_value="back",
+                box_title="НАСТРОЙКИ",
             )
             if sub == "create":
                 _, msgs = create_shortcuts()

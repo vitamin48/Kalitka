@@ -50,7 +50,7 @@ def handle_warp_control_menu() -> None:
             status_line = "[dim]ОСТАНОВЛЕН[/dim]"
 
         sub = select_menu(
-            title="УПРАВЛЕНИЕ WARP (USQUE + SING-BOX TUN)",
+            title="Управление WARP (usque + sing-box TUN):",
             options=[
                 ("start", "Запустить WARP"),
                 ("stop", "Остановить WARP (освободить TUN перед Happ/VPN)"),
@@ -66,6 +66,7 @@ def handle_warp_control_menu() -> None:
             ),
             allow_esc=True,
             esc_value="back",
+            box_title="НАСТРОЙКИ",
         )
 
         if sub == "back":
@@ -99,7 +100,7 @@ def handle_warp_settings_submenu(modules: list[str]) -> None:
         top3 = list(state.get("warp_top_snis") or [])
         top_str = ", ".join(f"{x.get('sni')} ({x.get('speed_mbps')} Мбит/с)" for x in top3) if top3 else "не сохранён"
         sub = select_menu(
-            title="НАСТРОЙКИ CLOUDFLARE WARP",
+            title="Настройки Cloudflare WARP:",
             options=[
                 ("warp_ctrl", "WARP (Запуск / Остановка / Перезапуск)"),
                 ("switch_sni", "Быстро переключить SNI из сохранённых (топ-3)"),
@@ -116,6 +117,7 @@ def handle_warp_settings_submenu(modules: list[str]) -> None:
             ),
             allow_esc=True,
             esc_value="back",
+            box_title="НАСТРОЙКИ",
         )
         if sub == "back":
             return

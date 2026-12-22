@@ -33,8 +33,9 @@ def select_menu(
         subtitle: str = "",
         allow_esc: bool = True,
         esc_value: str | None = None,
+        box_title: str = "МЕНЮ",
 ) -> str:
-    """Single-choice arrow-key menu using msvcrt + rich.live (zero extra deps)."""
+    """Single-choice arrow-key menu using msvcrt + rich.live (question/title rendered INSIDE panel)."""
     con = console or Console()
     if not options:
         raise ValueError("select_menu requires at least one option")
@@ -51,8 +52,12 @@ def select_menu(
 
     def _render() -> Panel:
         body = Text()
+        if title:
+            body.append(title + "\n", style="bold white")
         if subtitle:
-            body.append(subtitle + "\n\n", style="dim")
+            body.append(subtitle + "\n", style="dim")
+        if title or subtitle:
+            body.append("\n")
 
         for idx, (_, label) in enumerate(options):
             is_cur = idx == cursor
@@ -73,7 +78,8 @@ def select_menu(
             body.append("Esc", style="bold yellow")
             body.append(" назад", style="dim")
 
-        return Panel(body, title=f"[bold cyan]{title}[/bold cyan]", border_style="cyan", padding=(1, 2))
+        panel_border_title = f"[dim]{box_title}[/dim]" if box_title else None
+        return Panel(body, title=panel_border_title, border_style="cyan", padding=(1, 2))
 
     _flush_msvcrt()
     chosen_id: str | None = None
@@ -84,9 +90,9 @@ def select_menu(
             ch = msvcrt.getwch()
             if ch in ("\x00", "\xe0"):
                 ext = msvcrt.getwch()
-                if ext == "H":  # Up
+                if ext == "H":
                     cursor = (cursor - 1) % len(options)
-                elif ext == "P":  # Down
+                elif ext == "P":
                     cursor = (cursor + 1) % len(options)
             elif ch in ("\r", "\n"):
                 chosen_id, chosen_label = options[cursor]
@@ -122,7 +128,7 @@ def _fallback_select(
         con: Console,
         subtitle: str,
 ) -> str:
-    con.print(f"\n[bold cyan]{title}[/bold cyan]")
+    con.print(f"\n[bold white]{title}[/bold white]")
     if subtitle:
         con.print(f"[dim]{subtitle}[/dim]")
     for idx, (_, label) in enumerate(options, start=1):
@@ -137,8 +143,9 @@ def confirm_menu(
         default: bool = True,
         console: Console | None = None,
         subtitle: str = "",
+        box_title: str = "ПОДТВЕРЖДЕНИЕ",
 ) -> bool:
-    """Yes/No confirmation using arrow keys + Enter."""
+    """Yes/No confirmation using arrow keys + Enter (question rendered clearly INSIDE panel)."""
     con = console or Console()
     opts = [("yes", "Да"), ("no", "Нет")]
     default_idx = 0 if default else 1
@@ -157,8 +164,11 @@ def confirm_menu(
 
     def _render() -> Panel:
         body = Text()
+        body.append(title + "\n", style="bold white")
         if subtitle:
-            body.append(subtitle + "\n\n", style="dim")
+            body.append(subtitle + "\n", style="dim")
+        body.append("\n")
+
         for idx, (opt_id, label) in enumerate(opts):
             is_cur = idx == cursor
             if is_cur:
@@ -173,7 +183,9 @@ def confirm_menu(
         body.append(" выбор  •  ", style="dim")
         body.append("Enter", style="bold yellow")
         body.append(" подтвердить", style="dim")
-        return Panel(body, title=f"[bold white]{title}[/bold white]", border_style="cyan", padding=(0, 2))
+
+        panel_border_title = f"[dim]{box_title}[/dim]" if box_title else None
+        return Panel(body, title=panel_border_title, border_style="cyan", padding=(1, 2))
 
     _flush_msvcrt()
     result = default
@@ -183,7 +195,7 @@ def confirm_menu(
             ch = msvcrt.getwch()
             if ch in ("\x00", "\xe0"):
                 ext = msvcrt.getwch()
-                if ext in ("H", "P", "K", "M"):  # Up, Down, Left, Right
+                if ext in ("H", "P", "K", "M"):
                     cursor = 1 - cursor
             elif ch in ("\r", "\n"):
                 result = cursor == 0
@@ -233,9 +245,10 @@ def checkbox_menu(
         console: Console | None = None,
         subtitle: str = "",
         require_one: bool = False,
+        box_title: str = "МЕНЮ",
 ) -> list[str]:
     """
-    Interactive checkbox menu using built-in Windows msvcrt + rich.live (zero extra deps).
+    Interactive checkbox menu using built-in Windows msvcrt + rich.live (title rendered INSIDE panel).
     Controls: Up/Down arrows, Space (toggle), A (toggle all), Enter (confirm), Esc (keep initial).
     """
     con = console or Console()
@@ -258,8 +271,12 @@ def checkbox_menu(
 
     def _render() -> Panel:
         body = Text()
+        if title:
+            body.append(title + "\n", style="bold white")
         if subtitle:
-            body.append(subtitle + "\n\n", style="dim")
+            body.append(subtitle + "\n", style="dim")
+        if title or subtitle:
+            body.append("\n")
 
         for idx, (opt_id, label) in enumerate(options):
             is_cur = idx == cursor
@@ -291,7 +308,8 @@ def checkbox_menu(
         if notice:
             body.append(f"\n\n{notice}", style="bold yellow")
 
-        return Panel(body, title=f"[bold cyan]{title}[/bold cyan]", border_style="cyan", padding=(1, 2))
+        panel_border_title = f"[dim]{box_title}[/dim]" if box_title else None
+        return Panel(body, title=panel_border_title, border_style="cyan", padding=(1, 2))
 
     _flush_msvcrt()
 
@@ -352,7 +370,7 @@ def _fallback_numbered_checkbox(
         require_one: bool,
 ) -> list[str]:
     while True:
-        con.print(f"\n[bold cyan]{title}[/bold cyan]")
+        con.print(f"\n[bold white]{title}[/bold white]")
         if subtitle:
             con.print(f"[dim]{subtitle}[/dim]")
         for idx, (opt_id, label) in enumerate(options, start=1):
@@ -399,7 +417,7 @@ def offer_open_tg_link(link: str, console: Console, delay_sec: float = 0.0) -> N
     console.print(Panel(
         f"[bold yellow]{link}[/bold yellow]\n"
         f"[dim]Ссылка для Telegram{copied_note}. Без WARP звонки не работают.[/dim]",
-        title="[bold green]Прокси Telegram готов[/bold green]",
+        title="[dim]TELEGRAM[/dim]",
         border_style="green",
     ))
 

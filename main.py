@@ -52,7 +52,7 @@ def main() -> int:
 
     while True:
         st = load_state()
-        modules = list(st.get("enabled_modules") or ["youtube"])
+        modules = list(st.get("enabled_modules") or [])
         running = get_combine_status()
         active_bins = [k for k, v in running.items() if v]
         u_alive, sb_alive, tun_up = is_warp_running()
@@ -72,20 +72,22 @@ def main() -> int:
             ("exit", "Выход"),
         ])
 
+        mod_label = ", ".join(modules) if modules else "не выбраны"
         subtitle = (
-            f"Модули: [cyan]{', '.join(modules)}[/cyan] | "
+            f"Модули: [cyan]{mod_label}[/cyan] | "
             f"Работают: [green]{', '.join(active_bins) if active_bins else 'нет'}[/green] | "
             f"Автозапуск: {'[green]Да[/green]' if is_autostart_installed() else '[dim]Нет[/dim]'}\n"
             f"Канал обновлений и связи: [dim]{CHANNEL_URL}[/dim]"
         )
 
         mode = select_menu(
-            title="ГЛАВНОЕ МЕНЮ",
+            title="Выберите режим работы:",
             options=menu_opts,
             default_index=0,
             console=console,
             subtitle=subtitle,
             allow_esc=False,
+            box_title="МЕНЮ",
         )
 
         if mode == "exit":

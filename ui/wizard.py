@@ -42,6 +42,7 @@ from ui.shared import (
     CHANNEL_URL,
     console,
     needs_winws2,
+    open_channel,
     save_youtube_strategy_state,
     select_modules_menu,
 )
@@ -100,18 +101,25 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
         console.print(f"\n[dim]Разовый запуск остановлен — фоновая служба не установлена. Новости: {CHANNEL_URL}[/dim]")
         exit_label = "Выйти (модули сейчас остановлены)"
 
-    return select_menu(
-        title="ЧТО ДЕЛАЕМ ДАЛЬШЕ?",
-        options=[
-            ("exit", exit_label),
-            ("home", "Вернуться в стартовое меню"),
-            ("settings", "Открыть Настройки"),
-        ],
-        default_index=0,
-        console=console,
-        allow_esc=True,
-        esc_value="home",
-    )
+    while True:
+        choice = select_menu(
+            title="Что делаем дальше?",
+            options=[
+                ("exit", exit_label),
+                ("open_channel", f"Открыть Telegram-канал {CHANNEL_HANDLE} (новости и обновления)"),
+                ("home", "Вернуться в стартовое меню"),
+                ("settings", "Открыть Настройки"),
+            ],
+            default_index=0,
+            console=console,
+            allow_esc=True,
+            esc_value="home",
+            box_title="МЕНЮ",
+        )
+        if choice == "open_channel":
+            open_channel(direct=False)
+            continue
+        return choice
 
 
 def run_automatic_wizard() -> str:
@@ -120,7 +128,7 @@ def run_automatic_wizard() -> str:
     console.print("=" * 68)
 
     state = load_state()
-    modules = select_modules_menu(state.get("enabled_modules") or ["youtube"])
+    modules = select_modules_menu(list(state.get("enabled_modules") or []))
     state["enabled_modules"] = modules
     save_state(state)
 
@@ -255,7 +263,7 @@ def run_automatic_wizard() -> str:
         console.print("  [dim]Ярлыки Kalitka уже существуют (пересоздать можно в «Настройки → Ярлыки»).[/dim]")
 
     act = select_menu(
-        title="УСТАНОВИТЬ АВТОЗАПУСК ПОСЛЕ ПЕРЕЗАГРУЗКИ?",
+        title="Установить автозапуск после перезагрузки?",
         options=[
             ("autostart", "Да — установить в Планировщик заданий и сразу запустить в фоне (рекомендуется)"),
             ("foreground", "Нет — запустить только сейчас в этом окне"),
@@ -266,6 +274,7 @@ def run_automatic_wizard() -> str:
         subtitle="Скрытый режим с правильным порядком старта: winws2 → tg-ws-proxy → usque → sing-box.",
         allow_esc=True,
         esc_value="home",
+        box_title="МЕНЮ",
     )
 
     if act == "autostart":
