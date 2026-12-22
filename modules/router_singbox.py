@@ -64,6 +64,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
     Build unified sing-box 1.12+ TUN configuration:
     - RU domains, private IPs, own bypass executables -> direct
     - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
+    - Telegram web domains (telegram.org, t.me, tdesktop.com, etc.) -> ALWAYS via warp-out when WARP is enabled
     - Telegram + WARP -> UDP calls from Telegram go to warp-out (TCP stays on tg-ws-proxy)
     - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
     - Selected local .srs rule_sets + domains_warp.txt -> warp-out (usque SOCKS5)
@@ -115,7 +116,18 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
         route_rules.append({"domain_suffix": dc_domains, "outbound": "direct"})
         dns_rules.append({"domain_suffix": dc_domains, "server": "dns-direct"})
 
-    # Automatic Telegram routing inside WARP mode
+    # Always route Telegram web domains (e.g. telegram.org installer downloads, t.me) through WARP
+    route_rules.append({
+        "domain_suffix": TELEGRAM_DOMAINS,
+        "outbound": "warp-out",
+    })
+    dns_rules.append({
+        "domain_suffix": TELEGRAM_DOMAINS,
+        "query_type": ["A", "AAAA"],
+        "server": "dns-fakeip",
+    })
+
+    # Automatic Telegram app routing inside WARP mode
     if "telegram" in enabled_modules:
         # Both Telegram (tg-ws-proxy) and WARP enabled: route only UDP (voice/video calls) through WARP
         route_rules.append({
@@ -128,9 +140,10 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
             "network": "udp",
             "outbound": "warp-out",
         })
-        logger.info("sing-box rule: Telegram + WARP -> UDP calls via warp-out (TCP stays on tg-ws-proxy)")
+        logger.info(
+            "sing-box rule: Telegram + WARP -> web domains + UDP calls via warp-out (TCP app stays on tg-ws-proxy)")
     else:
-        # WARP only (no local Telegram proxy): route ALL Telegram traffic (TCP + UDP + domains) through WARP
+        # WARP only (no local Telegram proxy): route ALL Telegram app traffic (TCP + UDP) through WARP
         route_rules.append({
             "process_name": TELEGRAM_PROCESS_NAMES,
             "outbound": "warp-out",
@@ -138,15 +151,6 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
         route_rules.append({
             "ip_cidr": TELEGRAM_IP_CIDRS,
             "outbound": "warp-out",
-        })
-        route_rules.append({
-            "domain_suffix": TELEGRAM_DOMAINS,
-            "outbound": "warp-out",
-        })
-        dns_rules.append({
-            "domain_suffix": TELEGRAM_DOMAINS,
-            "query_type": ["A", "AAAA"],
-            "server": "dns-fakeip",
         })
         logger.info("sing-box rule: WARP without Telegram proxy -> full Telegram traffic via warp-out")
 

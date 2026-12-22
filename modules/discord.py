@@ -8,18 +8,41 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DISCORD_TCP_ARGS = [
+    "--out-range=-d10",
+    "--payload=tls_client_hello",
+    "--lua-desync=fakedsplit:pos=midsld:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5",
+]
 
-def build_discord_raw_args(domains_file: Path) -> list[str]:
+
+def _sanitize_tcp_args_for_discord(tcp_args: list[str] | None) -> list[str]:
+    """Reuse winning YouTube TLS desync strategy for Discord, stripping YouTube-specific wssize prefixes."""
+    if not tcp_args:
+        return list(DEFAULT_DISCORD_TCP_ARGS)
+
+    cleaned: list[str] = []
+    for tok in tcp_args:
+        if tok in ("--payload=all", "--in-range=-s1", "--in-range=x"):
+            continue
+        if tok.startswith("--lua-desync=wssize"):
+            continue
+        cleaned.append(tok)
+
+    if not any(t.startswith("--lua-desync=") for t in cleaned):
+        return list(DEFAULT_DISCORD_TCP_ARGS)
+    return cleaned
+
+
+def build_discord_raw_args(domains_file: Path, preferred_tcp_args: list[str] | None = None) -> list[str]:
     """Build combined TCP (TLS) + UDP (STUN / Discord Media / voice) winws2 profile for Discord."""
+    tcp_args = _sanitize_tcp_args_for_discord(preferred_tcp_args)
+    logger.info("Discord TCP strategy selected: %s", tcp_args)
     return [
         # Discord web, gateway, CDN
         "--filter-tcp=443,2053,2083,2087,2096,8443",
         "--filter-l7=tls",
         f"--hostlist={domains_file}",
-        "--out-range=-d10",
-        "--payload=tls_client_hello",
-        "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:ip_autottl=-2,3-20:repeats=6",
-        "--lua-desync=multisplit:pos=1,midsld",
+        *tcp_args,
         # Discord voice / STUN / media UDP
         "--new",
         "--filter-udp=19294-19344,50000-50100",

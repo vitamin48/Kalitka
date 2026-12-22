@@ -64,6 +64,23 @@ def is_any_combine_running() -> bool:
     return any(pids for pids in st.values())
 
 
+def is_adapter_present(adapter_name: str = "kalitka-tun") -> bool:
+    escaped = adapter_name.replace("'", "''")
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             f"if (Get-NetAdapter -Name '{escaped}' -ErrorAction SilentlyContinue) {{ 'YES' }} else {{ 'NO' }}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        return res.stdout.strip().upper() == "YES"
+    except Exception:
+        return False
+
+
 def is_adapter_up(adapter_name: str = "kalitka-tun") -> bool:
     escaped = adapter_name.replace("'", "''")
     try:
@@ -79,6 +96,26 @@ def is_adapter_up(adapter_name: str = "kalitka-tun") -> bool:
         return res.stdout.strip().lower() == "up"
     except Exception:
         return False
+
+
+def _wait_adapter_gone(adapter_name: str = "kalitka-tun", timeout_sec: float = 8.0) -> bool:
+    deadline = time.perf_counter() + timeout_sec
+    while time.perf_counter() < deadline:
+        if not is_adapter_present(adapter_name):
+            return True
+        time.sleep(0.35)
+    return not is_adapter_present(adapter_name)
+
+
+def _wait_adapter_up(adapter_name: str = "kalitka-tun", timeout_sec: float = 25.0) -> tuple[bool, float]:
+    """Poll until the TUN adapter actually exists and reaches Status == 'Up'."""
+    t0 = time.perf_counter()
+    deadline = t0 + timeout_sec
+    while time.perf_counter() < deadline:
+        if is_adapter_up(adapter_name):
+            return True, time.perf_counter() - t0
+        time.sleep(0.4)
+    return False, time.perf_counter() - t0
 
 
 def _stop_targets(targets: tuple[str, ...]) -> list[str]:
@@ -100,7 +137,10 @@ def _stop_targets(targets: tuple[str, ...]) -> list[str]:
 
 def stop_all_combine_processes() -> list[str]:
     # Stop sing-box first so TUN tears down cleanly before usque/winws2
-    return _stop_targets(("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe"))
+    stopped = _stop_targets(("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe"))
+    if any("sing-box.exe" in s for s in stopped):
+        _wait_adapter_gone("kalitka-tun", timeout_sec=6.0)
+    return stopped
 
 
 def _flush_dns_cache() -> None:
@@ -117,10 +157,13 @@ def is_warp_running() -> tuple[bool, bool, bool]:
 
 
 def stop_warp_only() -> list[str]:
-    """Stop ONLY sing-box.exe + usque.exe and flush FakeIP DNS cache (leaves winws2 & tg-ws-proxy running)."""
+    """Stop ONLY sing-box.exe + usque.exe, wait for Wintun removal, and flush FakeIP DNS cache."""
     logger.info("Stopping WARP only (sing-box + usque)...")
     stopped = _stop_targets(("sing-box.exe", "usque.exe"))
-    time.sleep(0.4)
+    if _wait_adapter_gone("kalitka-tun", timeout_sec=8.0):
+        logger.debug("kalitka-tun removed cleanly.")
+    else:
+        logger.warning("kalitka-tun still present after 8s wait.")
     _flush_dns_cache()
     stopped.append("Кэш DNS (включая FakeIP) очищен (ipconfig /flushdns).")
     return stopped
@@ -138,7 +181,7 @@ def _wait_local_port(port: int, timeout_sec: float = 5.0) -> bool:
 
 
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Start ONLY usque.exe -> sing-box.exe in detached background (leaves winws2 & tg-ws-proxy untouched)."""
+    """Start ONLY usque.exe -> sing-box.exe in detached background and verify kalitka-tun comes Up."""
     if not USQUE_EXE.exists():
         return False, "usque.exe не найден. Настройте модуль WARP в Настройках."
     if not SINGBOX_EXE.exists():
@@ -156,7 +199,9 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
         return True, "WARP (usque + sing-box TUN) уже запущен и работает."
 
     _stop_targets(("sing-box.exe", "usque.exe"))
-    time.sleep(0.3)
+    if is_adapter_present("kalitka-tun"):
+        logger.info("Waiting for stale kalitka-tun adapter to be released by Wintun...")
+        _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
     _flush_dns_cache()
 
     cfg_path = write_singbox_config(state, modules)
@@ -175,20 +220,21 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     time.sleep(0.4)
     sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
     logger.info("Starting WARP sing-box: %s", sb_cmd)
-    subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+    sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
 
-    for _ in range(16):
-        if is_adapter_up("kalitka-tun"):
-            time.sleep(0.5)
-            return True, "WARP (usque + sing-box kalitka-tun) успешно запущен."
-        time.sleep(0.25)
+    # Check actual existence + Up state of kalitka-tun (Win10 Wintun can take ~10-15s)
+    up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
+    if up:
+        logger.info("kalitka-tun came Up in %.2fs", elapsed)
+        return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({elapsed:.1f} с)."
 
-    return False, "sing-box запущен, но интерфейс kalitka-tun не перешёл в состояние Up. Проверьте лог singbox.log."
+    if sb_proc.poll() is not None:
+        return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
+    return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log."
 
 
 def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
     stop_warp_only()
-    time.sleep(0.4)
     return start_warp_only(enabled_modules)
 
 
@@ -230,7 +276,8 @@ def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> l
         if yt_block:
             blocks.append(yt_block)
     if "discord" in enabled_modules:
-        dc_block = build_discord_raw_args(RUNTIME_DOMAINS_DISCORD)
+        preferred_tcp = state.get("custom_tcp_args") or None
+        dc_block = build_discord_raw_args(RUNTIME_DOMAINS_DISCORD, preferred_tcp_args=preferred_tcp)
         if dc_block:
             blocks.append(dc_block)
 
@@ -337,9 +384,11 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
         return False, f"Ошибка регистрации задачи автозапуска: {err}"
 
     stop_all_combine_processes()
-    time.sleep(0.4)
     subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-    time.sleep(2.5)
+    if "warp" in enabled_modules:
+        _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+    else:
+        time.sleep(2.0)
     return True, f"Автозапуск '{AUTOSTART_TASK_NAME}' установлен (скрытый режим, правильный порядок запуска) и запущен!"
 
 
@@ -373,7 +422,7 @@ def start_combine_detached(bundle: BundlePaths | None, enabled_modules: list[str
         if SINGBOX_EXE.exists():
             cfg_path = write_singbox_config(state, enabled_modules)
             subprocess.Popen([str(SINGBOX_EXE), "run", "-c", str(cfg_path)], creationflags=flags, close_fds=True)
-            time.sleep(1.2)
+            _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
 
 
 def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
@@ -381,7 +430,6 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
     logger.info("Restarting combine in background for modules: %s", enabled_modules)
     _flush_dns_cache()
     stop_all_combine_processes()
-    time.sleep(0.5)
 
     state = load_state()
     if "warp" in enabled_modules:
@@ -390,7 +438,10 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
     if is_autostart_installed():
         _write_autostart_scripts(bundle, state, enabled_modules)
         subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-        time.sleep(2.8)
+        if "warp" in enabled_modules:
+            _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+        else:
+            time.sleep(2.5)
     else:
         start_combine_detached(bundle, enabled_modules)
 
@@ -426,7 +477,7 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
         logger.info("Starting usque: %s", usque_cmd)
         lf = USQUE_LOG_FILE.open("w", encoding="utf-8")
         procs.append(subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags))
-        time.sleep(1.8)
+        _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0)
         if SINGBOX_EXE.exists():
             cfg_path = write_singbox_config(state, enabled_modules)
             sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
