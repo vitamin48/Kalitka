@@ -8,6 +8,7 @@ from typing import Sequence
 
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.text import Text
@@ -23,6 +24,13 @@ def _flush_msvcrt() -> None:
             msvcrt.getwch()
     except Exception:
         pass
+
+
+def _append_markup_line(body: Text, text: str, base_style: str = "dim") -> None:
+    try:
+        body.append_text(Text.from_markup(text + "\n", style=base_style))
+    except Exception:
+        body.append(text + "\n", style=base_style)
 
 
 def select_menu(
@@ -55,14 +63,14 @@ def select_menu(
         if title:
             body.append(title + "\n", style="bold white")
         if subtitle:
-            body.append(subtitle + "\n", style="dim")
+            _append_markup_line(body, subtitle, base_style="dim")
         if title or subtitle:
             body.append("\n")
 
         for idx, (_, label) in enumerate(options):
             is_cur = idx == cursor
             if is_cur:
-                body.append("❯ ", style="bold cyan")
+                body.append("> ", style="bold cyan")
                 body.append(f"{label}\n", style="bold cyan")
             else:
                 body.append("  ")
@@ -117,7 +125,7 @@ def select_menu(
 
             live.update(_render(), refresh=True)
 
-    con.print(f"[dim]{title}:[/dim] [bold cyan]{chosen_label}[/bold cyan]")
+    con.print(f"[dim]{escape(title)}:[/dim] [bold cyan]{escape(chosen_label)}[/bold cyan]")
     return chosen_id if chosen_id is not None else options[cursor][0]
 
 
@@ -128,11 +136,11 @@ def _fallback_select(
         con: Console,
         subtitle: str,
 ) -> str:
-    con.print(f"\n[bold white]{title}[/bold white]")
+    con.print(f"\n[bold white]{escape(title)}[/bold white]")
     if subtitle:
-        con.print(f"[dim]{subtitle}[/dim]")
+        con.print(subtitle, style="dim")
     for idx, (_, label) in enumerate(options, start=1):
-        con.print(f"  [{idx}] {label}")
+        con.print(f"  [{idx}] {escape(label)}")
     choices = [str(i) for i in range(1, len(options) + 1)]
     picked = Prompt.ask("Выберите пункт", choices=choices, default=str(default_index + 1))
     return options[int(picked) - 1][0]
@@ -166,14 +174,14 @@ def confirm_menu(
         body = Text()
         body.append(title + "\n", style="bold white")
         if subtitle:
-            body.append(subtitle + "\n", style="dim")
+            _append_markup_line(body, subtitle, base_style="dim")
         body.append("\n")
 
         for idx, (opt_id, label) in enumerate(opts):
             is_cur = idx == cursor
             if is_cur:
                 color = "bold green" if opt_id == "yes" else "bold yellow"
-                body.append("❯ ", style=color)
+                body.append("> ", style=color)
                 body.append(f"{label}    ", style=color)
             else:
                 body.append("  ")
@@ -214,13 +222,13 @@ def confirm_menu(
             live.update(_render(), refresh=True)
 
     color = "green" if result else "yellow"
-    con.print(f"[dim]{title}:[/dim] [{color}]{'Да' if result else 'Нет'}[/{color}]")
+    con.print(f"[dim]{escape(title)}:[/dim] [{color}]{'Да' if result else 'Нет'}[/{color}]")
     return result
 
 
 def pause_enter(console: Console | None = None, text: str = "Нажмите Enter для продолжения...") -> None:
     con = console or Console()
-    con.print(f"\n[dim]{text}[/dim]")
+    con.print(f"\n[dim]{escape(text)}[/dim]")
     try:
         import msvcrt
 
@@ -274,14 +282,14 @@ def checkbox_menu(
         if title:
             body.append(title + "\n", style="bold white")
         if subtitle:
-            body.append(subtitle + "\n", style="dim")
+            _append_markup_line(body, subtitle, base_style="dim")
         if title or subtitle:
             body.append("\n")
 
         for idx, (opt_id, label) in enumerate(options):
             is_cur = idx == cursor
             is_sel = opt_id in selected
-            pointer = "❯ " if is_cur else "  "
+            pointer = "> " if is_cur else "  "
             box = "[x]" if is_sel else "[ ]"
 
             if is_cur:
@@ -349,7 +357,7 @@ def checkbox_menu(
                 else:
                     break
             elif ch == "\x1b":
-                con.print(f"[dim]{title}:[/dim] [yellow]без изменений[/yellow]")
+                con.print(f"[dim]{escape(title)}:[/dim] [yellow]без изменений[/yellow]")
                 return initial
             elif ch == "\x03":
                 raise KeyboardInterrupt
@@ -357,7 +365,7 @@ def checkbox_menu(
             live.update(_render(), refresh=True)
 
     chosen = [opt_id for opt_id, _ in options if opt_id in selected]
-    con.print(f"[dim]{title}:[/dim] [bold green]{', '.join(chosen) if chosen else 'ничего'}[/bold green]")
+    con.print(f"[dim]{escape(title)}:[/dim] [bold green]{', '.join(chosen) if chosen else 'ничего'}[/bold green]")
     return chosen
 
 
@@ -370,12 +378,12 @@ def _fallback_numbered_checkbox(
         require_one: bool,
 ) -> list[str]:
     while True:
-        con.print(f"\n[bold white]{title}[/bold white]")
+        con.print(f"\n[bold white]{escape(title)}[/bold white]")
         if subtitle:
-            con.print(f"[dim]{subtitle}[/dim]")
+            con.print(subtitle, style="dim")
         for idx, (opt_id, label) in enumerate(options, start=1):
             mark = "[bold green][x][/bold green]" if opt_id in selected else "[dim][ ][/dim]"
-            con.print(f"  {mark} {idx}. {label}")
+            con.print(f"  {mark} {idx}. {escape(label)}")
         raw = Prompt.ask(f"Переключить (1-{len(options)}) или Enter для подтверждения", default="").strip()
         if raw == "":
             if require_one and not selected:
