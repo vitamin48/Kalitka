@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -54,6 +55,7 @@ from core.process_guard import (
     stop_competitors,
     stop_vpn_conflicts,
 )
+from core.report_builder import build_diagnostic_report, is_telegram_running
 from core.security_check import (
     SecurityStatus,
     add_defender_exclusion,
@@ -61,7 +63,7 @@ from core.security_check import (
     open_smart_app_control_settings,
 )
 from core.service import complete_uninstall, get_service_status, stop_and_delete_service
-from core.shortcut import create_shortcuts, has_shortcuts, remove_shortcuts
+from core.shortcut import create_shortcuts, has_all_shortcuts, has_shortcuts, remove_shortcuts
 from core.ui_widgets import (
     checkbox_menu,
     confirm_menu,
@@ -99,6 +101,10 @@ from modules.warp import (
 console = Console()
 logger = logging.getLogger(__name__)
 
+CHANNEL_HANDLE = "@kalitka_one"
+CHANNEL_URL = "https://t.me/kalitka_one"
+CHANNEL_DIRECT_URL = "https://t.me/kalitka_one?direct"
+
 MODULE_META = [
     ("youtube", "YouTube (Zapret 2 / winws2.exe)"),
     ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),
@@ -109,6 +115,16 @@ MODULE_META = [
 
 def _needs_winws2(modules: list[str]) -> bool:
     return "youtube" in modules or "discord" in modules or "warp" in modules
+
+
+def _open_url_safe(url: str) -> None:
+    try:
+        os.startfile(url)
+    except Exception:
+        try:
+            subprocess.Popen(["cmd.exe", "/c", "start", "", url])
+        except Exception as exc:
+            logger.warning("Failed to open URL %s: %s", url, exc)
 
 
 def select_modules_menu(current: list[str]) -> list[str]:
@@ -240,17 +256,18 @@ def ensure_sac_allows_execution(sec: SecurityStatus, strict_auto: bool = False) 
     return confirm_menu("Всё равно попытаться продолжить?", default=False, console=console)
 
 
-def ensure_defender_exclusion_before_download() -> None:
+def ensure_defender_exclusion_auto() -> None:
+    """Automatically add APP_DIR to Windows Defender exclusions (with clear console and log notice)."""
     sec = get_security_status()
     if sec.defender_realtime and sec.app_dir_excluded is False:
-        console.print("\n[yellow][!] Защитник Windows активен, а папка приложения ещё не в исключениях.[/yellow]")
-        console.print(
-            "[dim]Без исключения архив zapret-win-bundle может быть заблокирован Защитником при скачивании.[/dim]")
-        if confirm_menu(f"Добавить папку {APP_DIR} в исключения Защитника Windows перед скачиванием?", default=True,
-                        console=console):
-            ok, msg = add_defender_exclusion(APP_DIR)
-            console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
-            time.sleep(0.5)
+        ok, msg = add_defender_exclusion(APP_DIR)
+        if ok:
+            logger.info("Auto-added Windows Defender exclusion for %s", APP_DIR)
+            console.print(
+                f"  [green][OK][/green] Папка [bold]{APP_DIR}[/bold] автоматически добавлена в исключения Защитника Windows (удаляется при полном удалении).")
+        else:
+            logger.warning("Auto-add Defender exclusion failed: %s", msg)
+            console.print(f"  [yellow][!][/yellow] Не удалось автоматически добавить исключение Защитника: {msg}")
 
 
 def ensure_dns_ready() -> bool:
@@ -296,14 +313,41 @@ def ensure_dns_ready() -> bool:
     return confirm_menu("Продолжить без подтверждённого DNS?", default=False, console=console)
 
 
+def handle_create_diagnostic_report() -> None:
+    console.print("\n[cyan][*] Собираю обезличенный отчёт диагностики (до 20 МБ логов до упаковки)...[/cyan]")
+    ok, zip_path, msg = build_diagnostic_report()
+    console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+    if not ok or zip_path is None:
+        return
+
+    console.print(Panel(
+        "Из архива автоматически удалены: имя пользователя Windows, внешний IP, домашний IP (192.168.x.x)\n"
+        "и секретный ключ Telegram. Файл [bold]warp_config.json[/bold] (приватный ключ) в архив НЕ включён.\n\n"
+        f"Отправьте файл в личку канала: [bold yellow]{CHANNEL_DIRECT_URL}[/bold yellow]\n"
+        f"Новости и обновления проекта: [bold cyan]{CHANNEL_URL}[/bold cyan] ({CHANNEL_HANDLE})",
+        title="[bold green]Отчёт готов к отправке[/bold green]",
+        border_style="green",
+    ))
+
+    if is_telegram_running():
+        if confirm_menu(f"Telegram запущен. Открыть чат {CHANNEL_DIRECT_URL} для отправки архива?", default=True,
+                        console=console):
+            _open_url_safe(CHANNEL_DIRECT_URL)
+    else:
+        console.print(
+            f"[dim]Запустите Telegram и перетащите файл {zip_path.name} с Рабочего стола в {CHANNEL_DIRECT_URL}[/dim]")
+        if confirm_menu(f"Всё равно открыть ссылку {CHANNEL_DIRECT_URL} (или канал {CHANNEL_HANDLE})?", default=False,
+                        console=console):
+            _open_url_safe(CHANNEL_DIRECT_URL)
+
+
 def prepare_module_binaries(enabled_modules: list[str], force: bool = False) -> BundlePaths | None:
     sync_ok, sync_msg = sync_runtime_configs()
     console.print(f"  [{'green' if sync_ok else 'yellow'}]{sync_msg}[/{'green' if sync_ok else 'yellow'}]")
 
     bundle: BundlePaths | None = discover_bundle_paths()
     if _needs_winws2(enabled_modules):
-        if bundle is None:
-            ensure_defender_exclusion_before_download()
+        ensure_defender_exclusion_auto()
         upd_ok, upd_msg, bundle = check_and_update_bundle(force=force, console=console)
         console.print(f"  [{'green' if upd_ok else 'red'}]{upd_msg}[/{'green' if upd_ok else 'red'}]")
 
@@ -450,12 +494,14 @@ def _ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
             f"Активные модули: [cyan]{', '.join(modules)}[/cyan]\n"
             "Программу можно смело закрывать — модули работают прямо сейчас\n"
             "и будут запускаться автоматически после каждой перезагрузки ПК."
-            + warp_tip,
+            + warp_tip
+            + f"\n\n[cyan]Если Kalitka помогла[/cyan] — подпишитесь на канал новостей и обновлений,\n"
+              f"это лучшая благодарность: [bold yellow]{CHANNEL_URL}[/bold yellow] ({CHANNEL_HANDLE})",
             border_style="green",
         ))
         exit_label = "Выйти (программа закроется, модули ПРОДОЛЖАТ работать в фоне)"
     else:
-        console.print("\n[dim]Разовый запуск остановлен — фоновая служба не установлена.[/dim]")
+        console.print(f"\n[dim]Разовый запуск остановлен — фоновая служба не установлена. Новости: {CHANNEL_URL}[/dim]")
         exit_label = "Выйти (модули сейчас остановлены)"
 
     return select_menu(
@@ -590,15 +636,18 @@ def run_automatic_wizard() -> str:
             else:
                 console.print(f"[red]Ошибка конфигурации sing-box: {sb_msg}[/red]")
 
-    # Ярлыки ДО предложения автозапуска
+    # Автоматическое создание ярлыков без вопроса, ТОЛЬКО если хотя бы одного ещё нет
     console.print("\n" + "=" * 68)
     console.print(f"[bold green]Выбранные модули настроены: {', '.join(modules)}[/bold green]")
     console.print("=" * 68)
 
-    if confirm_menu("Создать ярлык Kalitka на Рабочем столе и в меню «Пуск»?", default=True, console=console):
+    if not has_all_shortcuts():
         sc_ok, sc_msgs = create_shortcuts()
         for m in sc_msgs:
             console.print(f"  [{'green' if sc_ok else 'yellow'}]{m}[/{'green' if sc_ok else 'yellow'}]")
+    else:
+        logger.info("Shortcuts already exist, skipping automatic creation.")
+        console.print("  [dim]Ярлыки Kalitka уже существуют (пересоздать можно в «Настройки → Ярлыки»).[/dim]")
 
     act = select_menu(
         title="УСТАНОВИТЬ АВТОЗАПУСК ПОСЛЕ ПЕРЕЗАГРУЗКИ?",
@@ -718,7 +767,7 @@ def run_diagnostics_wizard() -> str:
                 console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
                 any_failed = True
 
-        opts: list[tuple[str, str]] = []
+        opts: list[tuple[str, str]] = [("report", "Собрать обезличенный отчёт (.zip) для разработчика")]
         if "warp" in modules:
             opts.append(("warp_ctrl", "WARP (Запуск / Остановка / Перезапуск)"))
             if state.get("warp_top_snis"):
@@ -754,6 +803,10 @@ def run_diagnostics_wizard() -> str:
                 esc_value="home",
             )
 
+        if nxt == "report":
+            handle_create_diagnostic_report()
+            pause_enter(console, "Нажмите Enter для возврата...")
+            continue
         if nxt == "warp_ctrl":
             handle_warp_control_menu()
             continue
@@ -871,6 +924,7 @@ def run_settings_menu() -> str:
                 ("run", "Запустить все выбранные модули сейчас (в этом окне)"),
                 ("autostart", "Установить / перезапустить автозапуск после перезагрузки"),
                 ("stop", "Остановить все фоновые процессы Kalitka"),
+                ("report", "Собрать обезличенный отчёт (.zip) для разработчика"),
                 ("security", "Защита Windows (Smart App Control / исключения Защитника)"),
                 ("shortcuts", "Ярлыки (Рабочий стол + меню «Пуск»)"),
                 ("update", "Принудительно обновить все выбранные движки и .srs списки"),
@@ -993,6 +1047,9 @@ def run_settings_menu() -> str:
                 console.print("[dim]Фоновые процессы Kalitka не запущены.[/dim]")
             console.print("[green][OK] Готово.[/green]")
 
+        elif ch == "report":
+            handle_create_diagnostic_report()
+
         elif ch == "security":
             sub = select_menu(
                 title="ЗАЩИТА WINDOWS",
@@ -1110,7 +1167,8 @@ def main() -> int:
         subtitle = (
             f"Модули: [cyan]{', '.join(modules)}[/cyan] | "
             f"Работают: [green]{', '.join(active_bins) if active_bins else 'нет'}[/green] | "
-            f"Автозапуск: {'[green]Да[/green]' if is_autostart_installed() else '[dim]Нет[/dim]'}"
+            f"Автозапуск: {'[green]Да[/green]' if is_autostart_installed() else '[dim]Нет[/dim]'}\n"
+            f"Канал обновлений и связи: [dim]{CHANNEL_URL}[/dim]"
         )
 
         mode = select_menu(

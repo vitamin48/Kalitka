@@ -49,6 +49,10 @@ def _get_shortcut_folders() -> dict[str, Path]:
     return {"desktop": desktop, "start_menu": start_menu}
 
 
+def get_desktop_dir() -> Path:
+    return _get_shortcut_folders()["desktop"]
+
+
 def get_shortcut_paths() -> list[Path]:
     folders = _get_shortcut_folders()
     return [
@@ -59,6 +63,11 @@ def get_shortcut_paths() -> list[Path]:
 
 def has_shortcuts() -> bool:
     return any(p.exists() for p in get_shortcut_paths())
+
+
+def has_all_shortcuts() -> bool:
+    paths = get_shortcut_paths()
+    return bool(paths) and all(p.exists() for p in paths)
 
 
 def _resolve_icon_location() -> str:
