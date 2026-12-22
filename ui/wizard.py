@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import logging
+import time
+
+from rich.panel import Panel
+
+from bench.auto_picker import pick_best_strategy
+from bench.circular import test_circular_strategy
+from config.settings import (
+    RUNTIME_DOMAINS_DISCORD,
+    RUNTIME_DOMAINS_WARP,
+    RUNTIME_DOMAINS_YOUTUBE,
+    RUNTIME_STRATEGIES_FILE,
+    load_state,
+    save_state,
+)
+from core.orchestrator import (
+    install_combine_autostart,
+    is_any_combine_running,
+    start_combine_foreground,
+    stop_all_combine_processes,
+)
+from core.security_check import get_security_status
+from core.service import get_service_status, stop_and_delete_service
+from core.shortcut import create_shortcuts, has_all_shortcuts
+from core.ui_widgets import offer_open_tg_link, select_menu
+from core.updater import BundlePaths, download_selected_rulesets
+from modules.router_singbox import validate_singbox_config, write_singbox_config
+from modules.telegram import configure_telegram_module, get_tg_proxy_link
+from modules.warp import ensure_warp_registered, pick_best_warp_profile
+from ui.preflight import (
+    ensure_dns_ready,
+    ensure_no_active_foreign_tun,
+    ensure_no_competitors,
+    ensure_no_vpn_conflicts,
+    ensure_sac_allows_execution,
+    prepare_module_binaries,
+)
+from ui.shared import (
+    CHANNEL_HANDLE,
+    CHANNEL_URL,
+    console,
+    needs_winws2,
+    save_youtube_strategy_state,
+    select_modules_menu,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
+    if "warp" in enabled_modules or needs_winws2(enabled_modules):
+        if not ensure_no_active_foreign_tun():
+            return
+    if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
+        return
+
+    state = load_state()
+    console.print(f"\n[cyan]Запуск модулей:[/cyan] [bold]{', '.join(enabled_modules)}[/bold]")
+    stop_all_combine_processes()
+    procs = start_combine_foreground(bundle, enabled_modules)
+
+    if "telegram" in enabled_modules:
+        link = get_tg_proxy_link(int(state.get("tg_port") or 1443), str(state.get("tg_secret") or ""))
+        offer_open_tg_link(link, console, delay_sec=1.5)
+
+    console.print("[dim]Kalitka работает. Для остановки всех модулей нажмите Ctrl+C.[/dim]")
+    try:
+        while any(p.poll() is None for p in procs):
+            time.sleep(0.6)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Останавливаю все модули Kalitka...[/yellow]")
+    finally:
+        stop_all_combine_processes()
+        console.print("[green][OK] Все модули остановлены.[/green]")
+
+
+def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
+    if autostart_active:
+        warp_tip = (
+            "\n\n[yellow]Совет по работе со сторонними VPN:[/yellow] перед включением Happ/другого VPN\n"
+            "можно остановить WARP в пункте «WARP (Запуск / Остановка / Перезапуск)» Главного меню,\n"
+            "а после отключения VPN — там же снова запустить или перезапустить WARP."
+            if "warp" in modules
+            else ""
+        )
+        console.print(Panel(
+            f"[bold green]ВСЁ УСПЕШНО НАСТРОЕНО И ЗАПУЩЕНО В ФОНЕ![/bold green]\n"
+            f"Активные модули: [cyan]{', '.join(modules)}[/cyan]\n"
+            "Программу можно смело закрывать — модули работают прямо сейчас\n"
+            "и будут запускаться автоматически после каждой перезагрузки ПК."
+            + warp_tip
+            + f"\n\n[cyan]Если Kalitka помогла[/cyan] — подпишитесь на канал новостей и обновлений,\n"
+              f"это лучшая благодарность: [bold yellow]{CHANNEL_URL}[/bold yellow] ({CHANNEL_HANDLE})",
+            border_style="green",
+        ))
+        exit_label = "Выйти (программа закроется, модули ПРОДОЛЖАТ работать в фоне)"
+    else:
+        console.print(f"\n[dim]Разовый запуск остановлен — фоновая служба не установлена. Новости: {CHANNEL_URL}[/dim]")
+        exit_label = "Выйти (модули сейчас остановлены)"
+
+    return select_menu(
+        title="ЧТО ДЕЛАЕМ ДАЛЬШЕ?",
+        options=[
+            ("exit", exit_label),
+            ("home", "Вернуться в стартовое меню"),
+            ("settings", "Открыть Настройки"),
+        ],
+        default_index=0,
+        console=console,
+        allow_esc=True,
+        esc_value="home",
+    )
+
+
+def run_automatic_wizard() -> str:
+    console.print("\n" + "=" * 68)
+    console.print("[bold cyan]АВТОМАТИЧЕСКАЯ НАСТРОЙКА KALITKA (ПОШАГОВО)[/bold cyan]")
+    console.print("=" * 68)
+
+    state = load_state()
+    modules = select_modules_menu(state.get("enabled_modules") or ["youtube"])
+    state["enabled_modules"] = modules
+    save_state(state)
+
+    if needs_winws2(modules):
+        sec = get_security_status()
+        if not ensure_sac_allows_execution(sec, strict_auto=True):
+            return "home"
+
+    _, svc_run, _ = get_service_status()
+    if svc_run:
+        stop_and_delete_service()
+    if is_any_combine_running():
+        stop_all_combine_processes()
+
+    if needs_winws2(modules) or "warp" in modules:
+        if not ensure_no_vpn_conflicts():
+            return "home"
+        if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
+            return "home"
+        if not ensure_dns_ready():
+            return "home"
+
+    console.print("\n[bold white]Скачивание только выбранных компонентов...[/bold white]")
+    bundle = prepare_module_binaries(modules, force=False)
+
+    # 1. YouTube (Zapret 2)
+    if "youtube" in modules:
+        if bundle is None:
+            console.print("[red]Не удалось загрузить zapret-win-bundle для YouTube.[/red]")
+            return "home"
+        console.print("\n[bold cyan]=== Настройка модуля: YouTube (Zapret 2) ===[/bold cyan]")
+        winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console)
+        state = load_state()
+        if winner and winner.result.success:
+            save_youtube_strategy_state(
+                state,
+                strategy_id=winner.strategy.get("id", "catalog"),
+                strategy_name=winner.strategy.get("name", "catalog"),
+                tcp_args=winner.strategy.get("tcp_args", []),
+                udp_args=winner.strategy.get("udp_args", []),
+                raw_args=[],
+                speed_mbps=winner.result.googlevideo_speed_mbps,
+                mode="catalog",
+            )
+        else:
+            console.print("[yellow]Одиночная стратегия не прошла полный тест — пробую оркестратор circular...[/yellow]")
+            raw_args, circ_res = test_circular_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, console)
+            if circ_res.success or (winner and winner.result.youtube_ok):
+                if circ_res.success:
+                    save_youtube_strategy_state(
+                        state,
+                        strategy_id="circular",
+                        strategy_name="Circular Orchestrator (5 стратегий)",
+                        tcp_args=[],
+                        udp_args=[],
+                        raw_args=raw_args,
+                        speed_mbps=circ_res.googlevideo_speed_mbps,
+                    )
+                elif winner:
+                    save_youtube_strategy_state(
+                        state,
+                        strategy_id=winner.strategy.get("id", "catalog"),
+                        strategy_name=winner.strategy.get("name", "catalog"),
+                        tcp_args=winner.strategy.get("tcp_args", []),
+                        udp_args=winner.strategy.get("udp_args", []),
+                        raw_args=[],
+                    )
+
+    # 2. Discord (Zapret 2)
+    if "discord" in modules:
+        console.print("\n[bold cyan]=== Модуль Discord (Zapret 2) ===[/bold cyan]")
+        console.print(
+            f"[green][OK][/green] Будет объединён в один процесс winws2.exe со списком {RUNTIME_DOMAINS_DISCORD.name} (TCP + UDP STUN/Media).")
+
+    # 3. Telegram (tg-ws-proxy-rs)
+    if "telegram" in modules:
+        console.print("\n[bold cyan]=== Настройка модуля: Telegram (tg-ws-proxy-rs) ===[/bold cyan]")
+        if "warp" in modules:
+            console.print(
+                "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), а UDP-звонки автоматически пойдут через WARP!")
+            console.print(
+                "[dim]Совет в Telegram: Настройки → Конфиденциальность → Звонки → Peer-to-Peer → «Никогда».[/dim]")
+        else:
+            console.print(
+                "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. Без WARP звонки не работают.[/dim]")
+        tg_ok, tg_msg = configure_telegram_module(console)
+        console.print(f"[{'green' if tg_ok else 'yellow'}]{tg_msg}[/{'green' if tg_ok else 'yellow'}]")
+
+    # 4. Cloudflare WARP (usque + sing-box)
+    if "warp" in modules:
+        console.print("\n[bold cyan]=== Настройка модуля: Cloudflare WARP (usque + sing-box TUN) ===[/bold cyan]")
+        if ensure_warp_registered(bundle, console):
+            best_warp = pick_best_warp_profile(console)
+            if not best_warp:
+                console.print("[red]Не удалось подобрать рабочий SNI для WARP.[/red]")
+            state = load_state()
+            geosites = ["russia_inside"]
+            state["warp_geosites"] = geosites
+            save_state(state)
+
+            console.print(
+                f"[cyan]В WARP направляются общий список заблокированных в РФ (russia_inside) и ваш файл:[/cyan]\n"
+                f"  [bold]{RUNTIME_DOMAINS_WARP}[/bold]\n"
+                f"[dim](Расширенные geosite-списки можно изменить в разделе «Настройки» -> «Cloudflare WARP»).[/dim]"
+            )
+            if "telegram" not in modules:
+                console.print(
+                    "[cyan]Модуль Telegram не выбран — весь трафик Telegram (чаты, медиа и звонки) автоматически направлен через WARP без настройки прокси![/cyan]")
+
+            _, rs_warnings = download_selected_rulesets(geosites, console=console)
+            for w in rs_warnings:
+                console.print(f"  [yellow]! {w}[/yellow]")
+
+            cfg_path = write_singbox_config(state, modules)
+            sb_ok, sb_msg = validate_singbox_config(cfg_path)
+            if sb_ok:
+                console.print("[green][OK] Конфигурация sing-box TUN проверена успешно![/green]")
+            else:
+                console.print(f"[red]Ошибка конфигурации sing-box: {sb_msg}[/red]")
+
+    # Автоматическое создание ярлыков без вопроса, ТОЛЬКО если хотя бы одного ещё нет
+    console.print("\n" + "=" * 68)
+    console.print(f"[bold green]Выбранные модули настроены: {', '.join(modules)}[/bold green]")
+    console.print("=" * 68)
+
+    if not has_all_shortcuts():
+        sc_ok, sc_msgs = create_shortcuts()
+        for m in sc_msgs:
+            console.print(f"  [{'green' if sc_ok else 'yellow'}]{m}[/{'green' if sc_ok else 'yellow'}]")
+    else:
+        logger.info("Shortcuts already exist, skipping automatic creation.")
+        console.print("  [dim]Ярлыки Kalitka уже существуют (пересоздать можно в «Настройки → Ярлыки»).[/dim]")
+
+    act = select_menu(
+        title="УСТАНОВИТЬ АВТОЗАПУСК ПОСЛЕ ПЕРЕЗАГРУЗКИ?",
+        options=[
+            ("autostart", "Да — установить в Планировщик заданий и сразу запустить в фоне (рекомендуется)"),
+            ("foreground", "Нет — запустить только сейчас в этом окне"),
+            ("settings", "Перейти в Настройки"),
+        ],
+        default_index=0,
+        console=console,
+        subtitle="Скрытый режим с правильным порядком старта: winws2 → tg-ws-proxy → usque → sing-box.",
+        allow_esc=True,
+        esc_value="home",
+    )
+
+    if act == "autostart":
+        ok, msg = install_combine_autostart(bundle, modules)
+        console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+        if ok and "telegram" in modules:
+            st = load_state()
+            link = get_tg_proxy_link(int(st.get("tg_port") or 1443), str(st.get("tg_secret") or ""))
+            offer_open_tg_link(link, console, delay_sec=0.0)
+        return ask_after_finish(autostart_active=ok, modules=modules)
+
+    if act == "foreground":
+        run_foreground_combine(bundle, modules)
+        return ask_after_finish(autostart_active=False, modules=modules)
+
+    if act == "settings":
+        return "settings"
+
+    return "home"
