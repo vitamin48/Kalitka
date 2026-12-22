@@ -24,10 +24,10 @@ from config.settings import (
     load_state,
 )
 from core.engine import Winws2Engine, build_winws2_args
-from core.updater import BundlePaths
+from core.updater import BundlePaths, discover_bundle_paths
 from modules.discord import build_discord_raw_args
 from modules.router_singbox import write_singbox_config
-from modules.telegram import build_tg_proxy_args
+from modules.telegram import build_tg_proxy_args, check_tg_proxy_alive, ensure_tg_proxy_running
 from modules.warp import build_usque_args
 from modules.youtube import build_youtube_raw_args
 
@@ -136,7 +136,6 @@ def _stop_targets(targets: tuple[str, ...]) -> list[str]:
 
 
 def stop_all_combine_processes() -> list[str]:
-    # Stop sing-box first so TUN tears down cleanly before usque/winws2
     stopped = _stop_targets(("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe"))
     if any("sing-box.exe" in s for s in stopped):
         _wait_adapter_gone("kalitka-tun", timeout_sec=6.0)
@@ -150,10 +149,74 @@ def _flush_dns_cache() -> None:
         pass
 
 
+def is_youtube_running() -> bool:
+    return bool(get_combine_status().get("winws2.exe"))
+
+
+def is_telegram_proxy_running() -> bool:
+    state = load_state()
+    port = int(state.get("tg_port") or 1443)
+    return bool(get_combine_status().get("tg-ws-proxy.exe")) and check_tg_proxy_alive(port)
+
+
 def is_warp_running() -> tuple[bool, bool, bool]:
     """Return (usque_alive, singbox_alive, kalitka_tun_up)."""
     st = get_combine_status()
     return bool(st.get("usque.exe")), bool(st.get("sing-box.exe")), is_adapter_up("kalitka-tun")
+
+
+def is_warp_fully_up() -> bool:
+    u_alive, sb_alive, tun_up = is_warp_running()
+    return u_alive and sb_alive and tun_up
+
+
+def stop_youtube_only() -> list[str]:
+    logger.info("Stopping YouTube (winws2.exe)...")
+    return _stop_targets(("winws2.exe",))
+
+
+def start_youtube_only(bundle: BundlePaths | None = None) -> tuple[bool, str]:
+    if is_youtube_running():
+        return True, "YouTube (winws2.exe) уже запущен."
+
+    bundle = bundle or discover_bundle_paths()
+    if bundle is None:
+        return False, "Движок winws2.exe не найден. Запустите «Быструю настройку» или обновите движки."
+
+    state = load_state()
+    raw_args = build_combined_winws2_raw_args(state, ["youtube"])
+    if not raw_args:
+        return False, "Стратегия для YouTube ещё не подобрана. Запустите «Быструю настройку»."
+
+    winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        subprocess.Popen(
+            [str(bundle.winws2_exe)] + winws_args,
+            cwd=str(bundle.winws2_exe.parent),
+            creationflags=flags,
+            close_fds=True,
+        )
+    except Exception as exc:
+        logger.exception("Failed to start winws2.exe: %s", exc)
+        return False, f"Не удалось запустить winws2.exe: {exc}"
+
+    time.sleep(0.9)
+    if is_youtube_running():
+        return True, "YouTube (winws2.exe) успешно запущен."
+    return False, "winws2.exe не удержался в памяти. Проверьте Smart App Control, Защитник Windows или конкурентов WinDivert."
+
+
+def stop_telegram_only() -> list[str]:
+    logger.info("Stopping Telegram proxy (tg-ws-proxy.exe)...")
+    return _stop_targets(("tg-ws-proxy.exe",))
+
+
+def start_telegram_only() -> tuple[bool, str]:
+    if not TG_PROXY_EXE.exists():
+        return False, "tg-ws-proxy.exe не найден. Запустите «Быструю настройку» или обновите движки."
+    state = load_state()
+    return ensure_tg_proxy_running(state)
 
 
 def stop_warp_only() -> list[str]:
@@ -183,19 +246,18 @@ def _wait_local_port(port: int, timeout_sec: float = 5.0) -> bool:
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
     """Start ONLY usque.exe -> sing-box.exe in detached background and verify kalitka-tun comes Up."""
     if not USQUE_EXE.exists():
-        return False, "usque.exe не найден. Настройте модуль WARP в Настройках."
+        return False, "usque.exe не найден. Запустите «Быструю настройку» или обновите движки."
     if not SINGBOX_EXE.exists():
-        return False, "sing-box.exe не найден. Настройте модуль WARP в Настройках."
+        return False, "sing-box.exe не найден. Запустите «Быструю настройку» или обновите движки."
     if not WARP_CONFIG_FILE.exists():
-        return False, "Не найден warp_config.json. Сначала выполните регистрацию WARP."
+        return False, "Не найден warp_config.json. Сначала выполните настройку WARP."
 
     state = load_state()
-    modules = list(enabled_modules or state.get("enabled_modules") or ["warp"])
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["warp"]) if m != "discord"]
     if "warp" not in modules:
         modules.append("warp")
 
-    u_alive, sb_alive, tun_up = is_warp_running()
-    if u_alive and sb_alive and tun_up:
+    if is_warp_fully_up():
         return True, "WARP (usque + sing-box TUN) уже запущен и работает."
 
     _stop_targets(("sing-box.exe", "usque.exe"))
@@ -222,7 +284,6 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     logger.info("Starting WARP sing-box: %s", sb_cmd)
     sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
 
-    # Check actual existence + Up state of kalitka-tun (Win10 Wintun can take ~10-15s)
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
     if up:
         logger.info("kalitka-tun came Up in %.2fs", elapsed)
@@ -275,11 +336,12 @@ def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> l
         yt_block = build_youtube_raw_args(state, RUNTIME_DOMAINS_YOUTUBE)
         if yt_block:
             blocks.append(yt_block)
-    if "discord" in enabled_modules:
-        preferred_tcp = state.get("custom_tcp_args") or None
-        dc_block = build_discord_raw_args(RUNTIME_DOMAINS_DISCORD, preferred_tcp_args=preferred_tcp)
-        if dc_block:
-            blocks.append(dc_block)
+    # Discord temporarily disabled
+    # if "discord" in enabled_modules:
+    #     preferred_tcp = state.get("custom_tcp_args") or None
+    #     dc_block = build_discord_raw_args(RUNTIME_DOMAINS_DISCORD, preferred_tcp_args=preferred_tcp)
+    #     if dc_block:
+    #         blocks.append(dc_block)
 
     combined: list[str] = []
     for idx, blk in enumerate(blocks):
@@ -295,13 +357,14 @@ def _ps_quote(val: str) -> str:
 
 def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
     """Generate pure-ASCII bg-runner.ps1 and launch-hidden.vbs with exact ordered startup."""
+    active = [m for m in enabled_modules if m != "discord"]
     lines: list[str] = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$AppDir = {_ps_quote(str(APP_DIR))}',
     ]
 
-    if ("youtube" in enabled_modules or "discord" in enabled_modules) and bundle is not None:
-        raw_args = build_combined_winws2_raw_args(state, enabled_modules)
+    if "youtube" in active and bundle is not None:
+        raw_args = build_combined_winws2_raw_args(state, active)
         if raw_args:
             winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
             ps_args = ", ".join(_ps_quote(a) for a in winws_args)
@@ -313,7 +376,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
                 'Start-Sleep -Milliseconds 900',
             ])
 
-    if "telegram" in enabled_modules and TG_PROXY_EXE.exists():
+    if "telegram" in active and TG_PROXY_EXE.exists():
         tg_args = build_tg_proxy_args(state, with_log_file=True)
         ps_tg = ", ".join(_ps_quote(a) for a in tg_args)
         lines.extend([
@@ -322,7 +385,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
             'Start-Process -FilePath $tgExe -ArgumentList ($tgArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
         ])
 
-    if "warp" in enabled_modules and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if "warp" in active and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_args = build_usque_args(state)
         ps_usque = ", ".join(_ps_quote(a) for a in usque_args)
         warp_port = int(state.get("warp_socks_port") or 1080)
@@ -336,7 +399,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
             'Start-Sleep -Milliseconds 500',
         ])
         if SINGBOX_EXE.exists():
-            write_singbox_config(state, enabled_modules)
+            write_singbox_config(state, active)
             lines.extend([
                 f'$sbExe = {_ps_quote(str(SINGBOX_EXE))}',
                 f'$sbCfg = {_ps_quote(str(SINGBOX_CONFIG_FILE))}',
@@ -355,10 +418,11 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
 
 def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
     """Create a single elevated Task Scheduler entry running ordered hidden startup after logon."""
+    active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
-    if "warp" in enabled_modules:
-        write_singbox_config(state, enabled_modules)
-    _write_autostart_scripts(bundle, state, enabled_modules)
+    if "warp" in active:
+        write_singbox_config(state, active)
+    _write_autostart_scripts(bundle, state, active)
 
     ps_register = (
         "$ErrorActionPreference = 'Stop';"
@@ -385,7 +449,7 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
 
     stop_all_combine_processes()
     subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-    if "warp" in enabled_modules:
+    if "warp" in active:
         _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
     else:
         time.sleep(2.0)
@@ -394,56 +458,35 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
 
 def start_combine_detached(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
     """Start all selected modules detached in background without Task Scheduler."""
-    state = load_state()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-
-    if ("youtube" in enabled_modules or "discord" in enabled_modules) and bundle is not None:
-        raw_args = build_combined_winws2_raw_args(state, enabled_modules)
-        if raw_args:
-            winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
-            subprocess.Popen(
-                [str(bundle.winws2_exe)] + winws_args,
-                cwd=str(bundle.winws2_exe.parent),
-                creationflags=flags,
-                close_fds=True,
-            )
-            time.sleep(0.8)
-
-    if "telegram" in enabled_modules and TG_PROXY_EXE.exists():
-        tg_cmd = [str(TG_PROXY_EXE)] + build_tg_proxy_args(state, with_log_file=True)
-        subprocess.Popen(tg_cmd, creationflags=flags, close_fds=True)
-
-    if "warp" in enabled_modules and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
-        usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
-        with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
-            subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True)
-        _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0)
-        time.sleep(0.4)
-        if SINGBOX_EXE.exists():
-            cfg_path = write_singbox_config(state, enabled_modules)
-            subprocess.Popen([str(SINGBOX_EXE), "run", "-c", str(cfg_path)], creationflags=flags, close_fds=True)
-            _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+    active = [m for m in enabled_modules if m != "discord"]
+    if "youtube" in active:
+        start_youtube_only(bundle)
+    if "telegram" in active:
+        start_telegram_only()
+    if "warp" in active:
+        start_warp_only(active)
 
 
 def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
     """Flush DNS, stop stale combine processes, and cleanly restart all enabled modules in background."""
-    logger.info("Restarting combine in background for modules: %s", enabled_modules)
+    active = [m for m in enabled_modules if m != "discord"]
+    logger.info("Restarting combine in background for modules: %s", active)
     _flush_dns_cache()
     stop_all_combine_processes()
 
     state = load_state()
-    if "warp" in enabled_modules:
-        write_singbox_config(state, enabled_modules)
+    if "warp" in active:
+        write_singbox_config(state, active)
 
     if is_autostart_installed():
-        _write_autostart_scripts(bundle, state, enabled_modules)
+        _write_autostart_scripts(bundle, state, active)
         subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-        if "warp" in enabled_modules:
+        if "warp" in active:
             _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
         else:
             time.sleep(2.5)
     else:
-        start_combine_detached(bundle, enabled_modules)
+        start_combine_detached(bundle, active)
 
     status = get_combine_status()
     started = [name for name, pids in status.items() if pids]
@@ -454,12 +497,13 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
 
 def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[str]) -> list[subprocess.Popen]:
     """Start all selected modules attached to the current session in proper order."""
+    active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
     procs: list[subprocess.Popen] = []
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    if ("youtube" in enabled_modules or "discord" in enabled_modules) and bundle is not None:
-        raw_args = build_combined_winws2_raw_args(state, enabled_modules)
+    if "youtube" in active and bundle is not None:
+        raw_args = build_combined_winws2_raw_args(state, active)
         if raw_args:
             eng = Winws2Engine(bundle)
             eng.start(RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args, enable_debug_log=True)
@@ -467,19 +511,19 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
                 procs.append(eng.process)
             time.sleep(0.8)
 
-    if "telegram" in enabled_modules and TG_PROXY_EXE.exists():
+    if "telegram" in active and TG_PROXY_EXE.exists():
         tg_cmd = [str(TG_PROXY_EXE)] + build_tg_proxy_args(state, with_log_file=True)
         logger.info("Starting tg-ws-proxy: %s", tg_cmd)
         procs.append(subprocess.Popen(tg_cmd, creationflags=creationflags))
 
-    if "warp" in enabled_modules and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if "warp" in active and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
         logger.info("Starting usque: %s", usque_cmd)
         lf = USQUE_LOG_FILE.open("w", encoding="utf-8")
         procs.append(subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags))
         _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0)
         if SINGBOX_EXE.exists():
-            cfg_path = write_singbox_config(state, enabled_modules)
+            cfg_path = write_singbox_config(state, active)
             sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
             logger.info("Starting sing-box: %s", sb_cmd)
             procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))

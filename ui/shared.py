@@ -22,15 +22,27 @@ CHANNEL_TG_URI = "tg://resolve?domain=kalitka_one"
 CHANNEL_DIRECT_TG_URI = "tg://resolve?domain=kalitka_one&direct"
 
 MODULE_META = [
-    ("youtube", "YouTube (Zapret 2 / winws2.exe)"),
-    ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),
-    ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; с WARP звонки автоматически идут через WARP)"),
+    ("youtube", "YouTube (Zapret 2)"),
+    # ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),  # Временно отключён
+    ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; с WARP звонки идут через WARP)"),
     ("warp", "Cloudflare WARP (usque MASQUE + единый TUN sing-box, russia_inside + domains_warp.txt)"),
 ]
 
+SERVICE_DISPLAY_NAMES = {
+    "youtube": "YouTube",
+    "telegram": "Telegram",
+    "warp": "WARP",
+}
+
+
+def get_active_modules(state: dict) -> list[str]:
+    """Return enabled modules with temporarily disabled ones (e.g. discord) filtered out."""
+    valid_ids = {mid for mid, _ in MODULE_META}
+    return [m for m in (state.get("enabled_modules") or []) if m in valid_ids]
+
 
 def needs_winws2(modules: list[str]) -> bool:
-    return "youtube" in modules or "discord" in modules or "warp" in modules
+    return "youtube" in modules or "warp" in modules
 
 
 def open_url_safe(url: str) -> None:
@@ -53,10 +65,12 @@ def open_channel(direct: bool = False) -> None:
 
 
 def select_modules_menu(current: list[str]) -> list[str]:
+    valid_ids = {mid for mid, _ in MODULE_META}
+    clean_current = [m for m in current if m in valid_ids]
     return checkbox_menu(
         title="Выберите нужные модули Kalitka:",
         options=MODULE_META,
-        default_selected=current,
+        default_selected=clean_current,
         console=console,
         subtitle="Стрелки ↑/↓ — перемещение, Пробел — отметить, Enter — подтвердить.",
         require_one=True,
@@ -73,8 +87,6 @@ def select_warp_geosites_menu(current: list[str], enabled_modules: list[str]) ->
         cid = item["id"]
         label = item["name"]
         if cid == "youtube" and "youtube" in enabled_modules:
-            label += " (уже в Zapret 2 — будет пропущен)"
-        if cid == "discord" and "discord" in enabled_modules:
             label += " (уже в Zapret 2 — будет пропущен)"
         options.append((cid, label))
 

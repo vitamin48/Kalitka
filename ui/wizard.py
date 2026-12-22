@@ -8,7 +8,6 @@ from rich.panel import Panel
 from bench.auto_picker import pick_best_strategy
 from bench.circular import test_circular_strategy
 from config.settings import (
-    RUNTIME_DOMAINS_DISCORD,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
     RUNTIME_STRATEGIES_FILE,
@@ -41,6 +40,7 @@ from ui.shared import (
     CHANNEL_HANDLE,
     CHANNEL_URL,
     console,
+    get_active_modules,
     needs_winws2,
     open_channel,
     save_youtube_strategy_state,
@@ -81,8 +81,8 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
     if autostart_active:
         warp_tip = (
             "\n\n[yellow]Совет по работе со сторонними VPN:[/yellow] перед включением Happ/другого VPN\n"
-            "можно остановить WARP в пункте «WARP (Запуск / Остановка / Перезапуск)» Главного меню,\n"
-            "а после отключения VPN — там же снова запустить или перезапустить WARP."
+            "можно остановить WARP в «Управлении сервисами» Главного меню,\n"
+            "а после отключения VPN — там же снова включить WARP."
             if "warp" in modules
             else ""
         )
@@ -124,11 +124,11 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
 
 def run_automatic_wizard() -> str:
     console.print("\n" + "=" * 68)
-    console.print("[bold cyan]АВТОМАТИЧЕСКАЯ НАСТРОЙКА KALITKA (ПОШАГОВО)[/bold cyan]")
+    console.print("[bold cyan]БЫСТРАЯ НАСТРОЙКА KALITKA (ПОШАГОВО)[/bold cyan]")
     console.print("=" * 68)
 
     state = load_state()
-    modules = select_modules_menu(list(state.get("enabled_modules") or []))
+    modules = select_modules_menu(get_active_modules(state))
     state["enabled_modules"] = modules
     save_state(state)
 
@@ -197,11 +197,8 @@ def run_automatic_wizard() -> str:
                         raw_args=[],
                     )
 
-    # 2. Discord (Zapret 2)
-    if "discord" in modules:
-        console.print("\n[bold cyan]=== Модуль Discord (Zapret 2) ===[/bold cyan]")
-        console.print(
-            f"[green][OK][/green] Будет объединён в один процесс winws2.exe со списком {RUNTIME_DOMAINS_DISCORD.name} (TCP + UDP STUN/Media).")
+    # 2. Discord (временно отключён)
+    # if "discord" in modules: ...
 
     # 3. Telegram (tg-ws-proxy-rs)
     if "telegram" in modules:

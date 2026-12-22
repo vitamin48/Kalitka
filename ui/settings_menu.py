@@ -13,7 +13,6 @@ from config.settings import (
     save_state,
 )
 from core.orchestrator import (
-    get_combine_status,
     install_combine_autostart,
     is_autostart_installed,
     stop_all_combine_processes,
@@ -25,7 +24,6 @@ from core.ui_widgets import confirm_menu, offer_open_tg_link, pause_enter, selec
 from core.updater import discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import configure_telegram_module, ensure_tg_proxy_running, get_tg_proxy_link
-from ui.diagnostics import handle_create_diagnostic_report
 from ui.preflight import (
     ensure_dns_ready,
     ensure_no_competitors,
@@ -35,51 +33,43 @@ from ui.preflight import (
 from ui.shared import (
     CHANNEL_HANDLE,
     console,
+    get_active_modules,
     open_channel,
     save_youtube_strategy_state,
     select_modules_menu,
 )
 from ui.warp_ui import handle_warp_settings_submenu
-from ui.wizard import run_foreground_combine
 
 
 def run_settings_menu() -> str:
-    """Unified arrow-key Settings menu. Returns 'home' or 'exit'."""
+    """Clean Settings menu without duplicates from Main Menu / Diagnostics."""
     while True:
         state = load_state()
-        modules = list(state.get("enabled_modules") or [])
+        modules = get_active_modules(state)
         sec = get_security_status()
-        running = get_combine_status()
-        active_bins = [k for k, v in running.items() if v]
 
         sac_color = "red" if sec.sac_blocking else "green"
         mod_label = ", ".join(modules) if modules else "не выбраны"
         status_text = (
             f"Модули: [cyan]{mod_label}[/cyan] | "
-            f"Работают: [green]{', '.join(active_bins) if active_bins else 'нет'}[/green]\n"
             f"Автозапуск: {'[green]Да[/green]' if is_autostart_installed() else '[dim]Нет[/dim]'} | "
-            f"Ярлыки: {'[green]Да[/green]' if has_shortcuts() else '[dim]Нет[/dim]'} | "
-            f"Smart App Control: [{sac_color}]{sec.sac_label}[/{sac_color}]\n"
-            f"Лог: [dim]{MAIN_LOG_FILE}[/dim]"
+            f"Ярлыки: {'[green]Да[/green]' if has_shortcuts() else '[dim]Нет[/dim]'}\n"
+            f"Smart App Control: [{sac_color}]{sec.sac_label}[/{sac_color}] | Лог: [dim]{MAIN_LOG_FILE}[/dim]"
         )
 
         ch = select_menu(
-            title="Управление модулями, стратегиями и службами:",
+            title="Дополнительные настройки (для продвинутых):",
             options=[
-                ("modules", "Изменить набор модулей (YouTube / Discord / Telegram / WARP)"),
+                ("modules", "Изменить набор модулей (YouTube / Telegram / WARP)"),
                 ("youtube", "Подобрать стратегию YouTube (каталог / blockcheck2 / circular)"),
-                ("telegram", "Настроить и запустить Telegram (tg-ws-proxy-rs)"),
+                ("telegram", "Настроить Telegram-прокси (tg-ws-proxy-rs)"),
                 ("warp", "Настройки Cloudflare WARP (Топ-3 SNI / geosite / domains_warp.txt)"),
-                ("run", "Запустить все выбранные модули сейчас (в этом окне)"),
-                ("autostart", "Установить / перезапустить автозапуск после перезагрузки"),
-                ("stop", "Остановить все фоновые процессы Kalitka"),
-                ("report", "Собрать обезличенный отчёт (.zip) для разработчика"),
-                ("open_channel", f"Открыть Telegram-канал {CHANNEL_HANDLE}"),
-                ("security", "Защита Windows (Smart App Control / исключения Защитника)"),
+                ("autostart", "Установить / обновить автозапуск после перезагрузки"),
                 ("shortcuts", "Ярлыки (Рабочий стол + меню «Пуск»)"),
-                ("update", "Принудительно обновить все выбранные движки и .srs списки"),
+                ("security", "Защита Windows и принудительное обновление движков"),
+                ("open_channel", f"Открыть Telegram-канал {CHANNEL_HANDLE}"),
                 ("uninstall", "Полное удаление из системы (всё + WinDivert + ярлыки + файлы)"),
-                ("home", "Назад в стартовое меню"),
+                ("home", "Назад в Главное меню"),
                 ("exit", "Выход"),
             ],
             default_index=0,
@@ -99,7 +89,7 @@ def run_settings_menu() -> str:
                 cfg_path = write_singbox_config(load_state(), modules)
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(
-                    f"[{'green' if ok else 'red'}]Правила sing-box (вкл. Telegram) обновлены: {msg}[/{'green' if ok else 'red'}]")
+                    f"[{'green' if ok else 'red'}]Правила sing-box обновлены: {msg}[/{'green' if ok else 'red'}]")
 
         elif ch == "youtube":
             bundle = prepare_module_binaries(["youtube"], force=False)
@@ -163,11 +153,13 @@ def run_settings_menu() -> str:
             console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
             if ok:
                 st = load_state()
-                if "telegram" not in (st.get("enabled_modules") or []):
-                    st["enabled_modules"] = list(st.get("enabled_modules") or []) + ["telegram"]
+                cur_mods = get_active_modules(st)
+                if "telegram" not in cur_mods:
+                    cur_mods.append("telegram")
+                    st["enabled_modules"] = cur_mods
                     save_state(st)
-                if "warp" in (st.get("enabled_modules") or []):
-                    write_singbox_config(st, st["enabled_modules"])
+                if "warp" in cur_mods:
+                    write_singbox_config(st, cur_mods)
                     console.print(
                         "[cyan]Связка активна: чаты через tg-ws-proxy, UDP-звонки Telegram автоматически через WARP.[/cyan]")
                 run_ok, run_msg = ensure_tg_proxy_running(st)
@@ -179,18 +171,11 @@ def run_settings_menu() -> str:
                             "Обновить задачу автозапуска с включённым модулем Telegram?", default=True,
                             console=console):
                         bundle = discover_bundle_paths()
-                        a_ok, a_msg = install_combine_autostart(bundle, st["enabled_modules"])
+                        a_ok, a_msg = install_combine_autostart(bundle, cur_mods)
                         console.print(f"[{'green' if a_ok else 'red'}]{a_msg}[/{'green' if a_ok else 'red'}]")
 
         elif ch == "warp":
             handle_warp_settings_submenu(modules)
-
-        elif ch == "run":
-            if not modules:
-                console.print("[yellow]Модули не выбраны — сначала отметьте их в «Изменить набор модулей».[/yellow]")
-                continue
-            bundle = prepare_module_binaries(modules, force=False)
-            run_foreground_combine(bundle, modules)
 
         elif ch == "autostart":
             if not modules:
@@ -203,41 +188,6 @@ def run_settings_menu() -> str:
                 st = load_state()
                 link = get_tg_proxy_link(int(st.get("tg_port") or 1443), str(st.get("tg_secret") or ""))
                 offer_open_tg_link(link, console, delay_sec=0.0)
-
-        elif ch == "stop":
-            stopped = stop_all_combine_processes()
-            if stopped:
-                for ln in stopped:
-                    console.print(f"  [cyan]• {ln}[/cyan]")
-            else:
-                console.print("[dim]Фоновые процессы Kalitka не запущены.[/dim]")
-            console.print("[green][OK] Готово.[/green]")
-
-        elif ch == "report":
-            handle_create_diagnostic_report()
-
-        elif ch == "open_channel":
-            open_channel(direct=False)
-
-        elif ch == "security":
-            sub = select_menu(
-                title="Параметры защиты Windows:",
-                options=[
-                    ("sac", "Открыть настройки Smart App Control (Безопасность Windows)"),
-                    ("excl", f"Добавить {APP_DIR} в исключения Защитника Windows"),
-                    ("back", "Назад"),
-                ],
-                default_index=0,
-                console=console,
-                allow_esc=True,
-                esc_value="back",
-                box_title="НАСТРОЙКИ",
-            )
-            if sub == "sac":
-                open_smart_app_control_settings()
-            elif sub == "excl":
-                ok, msg = add_defender_exclusion(APP_DIR)
-                console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
 
         elif ch == "shortcuts":
             sub = select_menu(
@@ -264,11 +214,35 @@ def run_settings_menu() -> str:
                 if not removed:
                     console.print("[dim]Ярлыки не найдены.[/dim]")
 
-        elif ch == "update":
-            stop_all_combine_processes()
-            prepare_module_binaries(modules, force=True)
-            if "warp" in modules:
-                download_selected_rulesets(state.get("warp_geosites") or ["russia_inside"], force=True, console=console)
+        elif ch == "security":
+            sub = select_menu(
+                title="Защита Windows и обновления:",
+                options=[
+                    ("update", "Принудительно обновить все выбранные движки и .srs списки"),
+                    ("sac", "Открыть настройки Smart App Control (Безопасность Windows)"),
+                    ("excl", f"Добавить {APP_DIR} в исключения Защитника Windows"),
+                    ("back", "Назад"),
+                ],
+                default_index=0,
+                console=console,
+                allow_esc=True,
+                esc_value="back",
+                box_title="НАСТРОЙКИ",
+            )
+            if sub == "update":
+                stop_all_combine_processes()
+                prepare_module_binaries(modules, force=True)
+                if "warp" in modules:
+                    download_selected_rulesets(state.get("warp_geosites") or ["russia_inside"], force=True,
+                                               console=console)
+            elif sub == "sac":
+                open_smart_app_control_settings()
+            elif sub == "excl":
+                ok, msg = add_defender_exclusion(APP_DIR)
+                console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+
+        elif ch == "open_channel":
+            open_channel(direct=False)
 
         elif ch == "uninstall":
             if confirm_menu("Точно полностью удалить Kalitka, автозапуск, WinDivert, ярлыки и все файлы?",

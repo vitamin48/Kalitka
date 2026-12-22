@@ -2,25 +2,39 @@ from __future__ import annotations
 
 import subprocess
 
-from config.settings import RUNTIME_DOMAINS_WARP, load_state, save_state
+from config.settings import RUNTIME_DOMAINS_WARP, WARP_CONFIG_FILE, load_state, save_state
 from core.orchestrator import (
     is_autostart_installed,
+    is_telegram_proxy_running,
+    is_warp_fully_up,
     is_warp_running,
+    is_youtube_running,
+    restart_combine_in_background,
     restart_warp_only,
+    start_telegram_only,
     start_warp_only,
+    start_youtube_only,
+    stop_telegram_only,
     stop_warp_only,
+    stop_youtube_only,
 )
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
-from core.updater import download_selected_rulesets
+from core.updater import discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
+from modules.telegram import get_tg_proxy_link
 from modules.warp import (
     check_warp_via_socks,
     ensure_warp_registered,
     pick_best_warp_profile,
     switch_warp_sni_from_top,
 )
-from ui.preflight import ensure_no_active_foreign_tun, ensure_no_vpn_conflicts, prepare_module_binaries
-from ui.shared import console, select_warp_geosites_menu
+from ui.preflight import (
+    ensure_no_active_foreign_tun,
+    ensure_no_competitors,
+    ensure_no_vpn_conflicts,
+    prepare_module_binaries,
+)
+from ui.shared import console, get_active_modules, select_warp_geosites_menu
 
 
 def apply_warp_sni_change_to_running(modules: list[str]) -> None:
@@ -33,11 +47,119 @@ def apply_warp_sni_change_to_running(modules: list[str]) -> None:
             console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
 
 
+def handle_services_control_menu() -> None:
+    """Independent 1-click toggle (Start/Stop) for YouTube, Telegram, and WARP + Restart All."""
+    while True:
+        state = load_state()
+        modules = get_active_modules(state)
+
+        yt_on = is_youtube_running()
+        tg_on = is_telegram_proxy_running()
+        warp_on = is_warp_fully_up()
+
+        opts: list[tuple[str, str]] = []
+        if "youtube" in modules or state.get("selected_strategy_name"):
+            opts.append((
+                "toggle_yt",
+                f"YouTube  [{'РАБОТАЕТ' if yt_on else 'ОСТАНОВЛЕН'}] — {'Остановить' if yt_on else 'Включить'}",
+            ))
+        if "telegram" in modules or state.get("tg_secret"):
+            opts.append((
+                "toggle_tg",
+                f"Telegram [{'РАБОТАЕТ' if tg_on else 'ОСТАНОВЛЕН'}] — {'Остановить' if tg_on else 'Включить'}",
+            ))
+        if "warp" in modules or WARP_CONFIG_FILE.exists():
+            opts.append((
+                "toggle_warp",
+                f"WARP     [{'РАБОТАЕТ' if warp_on else 'ОСТАНОВЛЕН'}] — {'Остановить' if warp_on else 'Включить'}",
+            ))
+
+        if modules:
+            opts.append(("restart_all", "Перезапустить все выбранные сервисы"))
+        opts.append(("back", "Назад в Главное меню"))
+
+        status_parts = []
+        if "youtube" in modules:
+            status_parts.append(f"YouTube: {'[green]Работает[/green]' if yt_on else '[red]Остановлен[/red]'}")
+        if "telegram" in modules:
+            status_parts.append(f"Telegram: {'[green]Работает[/green]' if tg_on else '[red]Остановлен[/red]'}")
+        if "warp" in modules:
+            status_parts.append(f"WARP: {'[green]Работает[/green]' if warp_on else '[red]Остановлен[/red]'}")
+
+        sub = select_menu(
+            title="Управление сервисами (нажмите Enter для включения/остановки):",
+            options=opts,
+            default_index=0,
+            console=console,
+            subtitle=(" | ".join(status_parts) + "\n" if status_parts else "")
+                     + "Остановка действует в текущей сессии и не удаляет автозапуск.",
+            allow_esc=True,
+            esc_value="back",
+            box_title="СЕРВИСЫ",
+        )
+
+        if sub == "back":
+            return
+
+        if sub == "toggle_yt":
+            if yt_on:
+                for ln in stop_youtube_only():
+                    console.print(f"  [cyan]• {ln}[/cyan]")
+                console.print("[yellow][OK] YouTube остановлен.[/yellow]")
+            else:
+                if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
+                    continue
+                bundle = prepare_module_binaries(["youtube"], force=False)
+                ok, msg = start_youtube_only(bundle)
+                console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+
+        elif sub == "toggle_tg":
+            if tg_on:
+                for ln in stop_telegram_only():
+                    console.print(f"  [cyan]• {ln}[/cyan]")
+                console.print("[yellow][OK] Telegram-прокси остановлен.[/yellow]")
+            else:
+                prepare_module_binaries(["telegram"], force=False)
+                ok, msg = start_telegram_only()
+                console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+                if ok:
+                    st = load_state()
+                    link = get_tg_proxy_link(int(st.get("tg_port") or 1443), str(st.get("tg_secret") or ""))
+                    console.print(f"  [dim]Ссылка для Telegram: {link}[/dim]")
+
+        elif sub == "toggle_warp":
+            if warp_on:
+                for ln in stop_warp_only():
+                    console.print(f"  [cyan]• {ln}[/cyan]")
+                console.print("[yellow][OK] WARP остановлен (теперь можно безопасно включать сторонний VPN).[/yellow]")
+            else:
+                if not ensure_no_active_foreign_tun():
+                    continue
+                prepare_module_binaries(["warp"], force=False)
+                ok, msg = start_warp_only(modules)
+                console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+                if ok:
+                    wport = int(state.get("warp_socks_port") or 1080)
+                    wok, colo, loc, _ = check_warp_via_socks(wport, measure_speed=False)
+                    if wok:
+                        console.print(
+                            f"[bold green][OK] Связь через WARP подтверждена (узел {colo}, {loc})![/bold green]")
+
+        elif sub == "restart_all":
+            if "warp" in modules and not ensure_no_active_foreign_tun():
+                continue
+            if not ensure_no_competitors(allow_own_winws2=True, interactive_kill=True):
+                continue
+            bundle = prepare_module_binaries(modules, force=False)
+            ok, msg = restart_combine_in_background(bundle, modules)
+            console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+
+
 def handle_warp_control_menu() -> None:
     """Explicit Start / Stop / Restart menu for WARP only (leaves winws2 & tg-ws-proxy untouched)."""
     while True:
         state = load_state()
-        modules = list(state.get("enabled_modules") or [])
+        modules = get_active_modules(state)
         u_alive, sb_alive, tun_up = is_warp_running()
         warp_port = int(state.get("warp_socks_port") or 1080)
         cur_sni = str(state.get("warp_sni") or "?")
@@ -55,13 +177,13 @@ def handle_warp_control_menu() -> None:
                 ("start", "Запустить WARP"),
                 ("stop", "Остановить WARP (освободить TUN перед Happ/VPN)"),
                 ("restart", "Перезапустить WARP (восстановить после стороннего VPN)"),
-                ("back", "Назад в Главное меню"),
+                ("back", "Назад"),
             ],
             default_index=0 if not (u_alive and sb_alive and tun_up) else 2,
             console=console,
             subtitle=(
                 f"Состояние WARP: {status_line}\n"
-                "Затрагивает только WARP (YouTube, Discord и Telegram продолжают работать).\n"
+                "Затрагивает только WARP (YouTube и Telegram продолжают работать).\n"
                 "Остановка действует в текущей сессии и не удаляет автозапуск."
             ),
             allow_esc=True,
@@ -76,7 +198,7 @@ def handle_warp_control_menu() -> None:
             for ln in stop_warp_only():
                 console.print(f"  [cyan]• {ln}[/cyan]")
             console.print(
-                "[green][OK] WARP остановлен (YouTube/Discord/Telegram не затронуты). Теперь можно безопасно включать сторонний VPN.[/green]")
+                "[green][OK] WARP остановлен (YouTube и Telegram не затронуты). Теперь можно безопасно включать сторонний VPN.[/green]")
             continue
 
         if sub in ("start", "restart"):
@@ -136,14 +258,16 @@ def handle_warp_settings_submenu(modules: list[str]) -> None:
             if ensure_warp_registered(bundle, console):
                 pick_best_warp_profile(console)
                 st = load_state()
-                if "warp" not in (st.get("enabled_modules") or []):
-                    st["enabled_modules"] = list(st.get("enabled_modules") or []) + ["warp"]
+                cur_mods = get_active_modules(st)
+                if "warp" not in cur_mods:
+                    cur_mods.append("warp")
+                    st["enabled_modules"] = cur_mods
                     save_state(st)
                 download_selected_rulesets(st.get("warp_geosites") or ["russia_inside"], console=console)
-                cfg_path = write_singbox_config(st, st["enabled_modules"])
+                cfg_path = write_singbox_config(st, cur_mods)
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
-                apply_warp_sni_change_to_running(st["enabled_modules"])
+                apply_warp_sni_change_to_running(cur_mods)
         elif sub == "geosite":
             geosites = select_warp_geosites_menu(state.get("warp_geosites") or ["russia_inside"], modules)
             state["warp_geosites"] = geosites

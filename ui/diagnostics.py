@@ -9,26 +9,39 @@ from core.orchestrator import (
     is_adapter_up,
     is_any_combine_running,
     is_autostart_installed,
+    is_telegram_proxy_running,
+    is_warp_fully_up,
     is_warp_running,
+    is_youtube_running,
+    restart_combine_in_background,
+    start_telegram_only,
+    start_warp_only,
+    start_youtube_only,
     stop_warp_only,
 )
 from core.process_guard import get_active_foreign_tun_adapters
 from core.report_builder import build_diagnostic_report, is_telegram_running
 from core.security_check import get_security_status
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
-from modules.discord import check_discord_reachable
-from modules.telegram import check_tg_proxy_alive, get_tg_proxy_link
+from core.updater import discover_bundle_paths
+from modules.telegram import get_tg_proxy_link
 from modules.warp import check_warp_via_socks, pick_best_warp_profile, switch_warp_sni_from_top
-from ui.preflight import ensure_dns_ready, ensure_no_vpn_conflicts
+from ui.preflight import (
+    ensure_dns_ready,
+    ensure_no_active_foreign_tun,
+    ensure_no_competitors,
+    ensure_no_vpn_conflicts,
+)
 from ui.shared import (
     CHANNEL_DIRECT_TG_URI,
     CHANNEL_DIRECT_URL,
     CHANNEL_HANDLE,
     CHANNEL_URL,
     console,
+    get_active_modules,
     open_channel,
 )
-from ui.warp_ui import apply_warp_sni_change_to_running, handle_warp_control_menu
+from ui.warp_ui import apply_warp_sni_change_to_running, handle_services_control_menu
 
 
 def handle_create_diagnostic_report() -> None:
@@ -69,7 +82,7 @@ def handle_create_diagnostic_report() -> None:
 def run_startup_warp_check() -> None:
     """Read-only WARP health check on startup: warns without auto-restarting."""
     state = load_state()
-    modules = list(state.get("enabled_modules") or [])
+    modules = get_active_modules(state)
     if "warp" not in modules or not WARP_CONFIG_FILE.exists():
         return
     if not (is_autostart_installed() or is_any_combine_running()):
@@ -88,7 +101,7 @@ def run_startup_warp_check() -> None:
     console.print(
         "\n[bold yellow][!] Обнаружен сбой WARP или маршрутов TUN (возможно, включался сторонний VPN).[/bold yellow]")
     console.print(
-        "[dim]Запустить или перезапустить WARP можно вручную через пункт «WARP (Запуск / Остановка / Перезапуск)» в Главном меню.[/dim]")
+        "[dim]Вы можете включить или перезапустить WARP в пункте «Управление сервисами» в Главном меню.[/dim]")
 
 
 def run_diagnostics_wizard() -> str:
@@ -98,9 +111,9 @@ def run_diagnostics_wizard() -> str:
         console.print("=" * 68)
 
         state = load_state()
-        modules = list(state.get("enabled_modules") or [])
+        modules = get_active_modules(state)
         running = get_combine_status()
-        console.print(f"  Активные модули в конфиге : [cyan]{', '.join(modules) if modules else 'не выбраны'}[/cyan]")
+        console.print(f"  Выбранные сервисы         : [cyan]{', '.join(modules) if modules else 'не выбраны'}[/cyan]")
         console.print(
             f"  Автозапуск (Планировщик)  : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
         for bname, pids in running.items():
@@ -115,37 +128,43 @@ def run_diagnostics_wizard() -> str:
         if foreign_tuns:
             console.print(f"  [yellow]Активный сторонний VPN TUN: {', '.join(n for n, _ in foreign_tuns)}[/yellow]")
 
+        stopped_services: list[str] = []
+        if "youtube" in modules and not is_youtube_running():
+            stopped_services.append("youtube")
+        if "telegram" in modules and not is_telegram_proxy_running():
+            stopped_services.append("telegram")
+        if "warp" in modules and not is_warp_fully_up():
+            stopped_services.append("warp")
+
         dns_ok = ensure_dns_ready()
-        any_failed = not dns_ok
+        any_failed = (not dns_ok) or bool(stopped_services)
 
         if "youtube" in modules and dns_ok:
-            console.print("\n[cyan]Проверка YouTube...[/cyan]")
-            res = YouTubeDeepTester().run_deep_test()
-            if res.success:
-                console.print(
-                    f"  [green][OK][/green] YouTube: {res.youtube_ms:.0f} мс | googlevideo: {res.googlevideo_speed_mbps:.2f} Мбит/с")
+            if not is_youtube_running():
+                console.print("\n[yellow][!] YouTube (winws2.exe) сейчас остановлен — тест пропущен.[/yellow]")
             else:
-                console.print(f"  [red][FAIL][/red] YouTube: {res.error}")
-                any_failed = True
+                console.print("\n[cyan]Проверка YouTube...[/cyan]")
+                res = YouTubeDeepTester().run_deep_test()
+                if res.success:
+                    console.print(
+                        f"  [green][OK][/green] YouTube: {res.youtube_ms:.0f} мс | googlevideo: {res.googlevideo_speed_mbps:.2f} Мбит/с")
+                else:
+                    console.print(f"  [red][FAIL][/red] YouTube: {res.error}")
+                    any_failed = True
 
-        if "discord" in modules and dns_ok:
-            dc_ok, dc_ms, dc_err = check_discord_reachable()
-            console.print(
-                f"  [{'green' if dc_ok else 'red'}][{'OK' if dc_ok else 'FAIL'}][/{'green' if dc_ok else 'red'}] Discord API: {dc_ms:.0f} мс {dc_err}")
-            if not dc_ok:
-                any_failed = True
+        # Discord temporarily disabled
+        # if "discord" in modules and dns_ok:
+        #     dc_ok, dc_ms, dc_err = check_discord_reachable()
 
         if "telegram" in modules:
             port = int(state.get("tg_port") or 1443)
-            alive = check_tg_proxy_alive(port)
+            alive = is_telegram_proxy_running()
             link = get_tg_proxy_link(port, str(state.get("tg_secret") or ""))
             console.print(
                 f"  [{'green' if alive else 'yellow'}][{'OK' if alive else 'STOP'}][/{'green' if alive else 'yellow'}] Telegram WS proxy 127.0.0.1:{port}")
             console.print(f"  [dim]Ссылка прокси: {link}[/dim]")
             if "warp" in modules:
                 console.print("  [dim]Звонки Telegram (UDP) автоматически маршрутизируются через WARP.[/dim]")
-            if not alive:
-                any_failed = True
         elif "warp" in modules:
             console.print(
                 "  [dim]Telegram (чаты, медиа и звонки) автоматически направлен через WARP без локального прокси.[/dim]")
@@ -157,17 +176,23 @@ def run_diagnostics_wizard() -> str:
             top_txt = ", ".join(str(x.get("sni")) for x in top3) if top3 else "нет"
             tun_txt = "[green]Up[/green]" if is_adapter_up("kalitka-tun") else "[red]Down[/red]"
             console.print(f"  [dim]WARP SNI: {cur_sni} | Топ-3: {top_txt} | Адаптер kalitka-tun:[/dim] {tun_txt}")
-            wok, colo, loc, mbps = check_warp_via_socks(wport, measure_speed=True)
-            if wok:
-                console.print(
-                    f"  [green][OK][/green] WARP SOCKS5 (127.0.0.1:{wport}): colo={colo} loc={loc} | {mbps:.2f} Мбит/с")
+            if not is_warp_fully_up():
+                console.print("  [yellow][!] WARP сейчас не запущен.[/yellow]")
             else:
-                console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
-                any_failed = True
+                wok, colo, loc, mbps = check_warp_via_socks(wport, measure_speed=True)
+                if wok:
+                    console.print(
+                        f"  [green][OK][/green] WARP SOCKS5 (127.0.0.1:{wport}): colo={colo} loc={loc} | {mbps:.2f} Мбит/с")
+                else:
+                    console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
+                    any_failed = True
 
-        opts: list[tuple[str, str]] = [("report", "Собрать обезличенный отчёт (.zip) для разработчика")]
+        opts: list[tuple[str, str]] = []
+        if stopped_services:
+            opts.append(("start_stopped", f"Запустить остановленные сервисы ({', '.join(stopped_services)})"))
+        opts.append(("report", "Собрать обезличенный отчёт (.zip) для разработчика"))
+        opts.append(("services_ctrl", "Управление сервисами (вкл/выкл YouTube, Telegram, WARP)"))
         if "warp" in modules:
-            opts.append(("warp_ctrl", "WARP (Запуск / Остановка / Перезапуск)"))
             if state.get("warp_top_snis"):
                 opts.append(("switch_sni", "Быстро переключить SNI WARP из сохранённых (топ-3)"))
             opts.append(("repick_warp", "Переподбрать SNI WARP заново (полный замер)"))
@@ -176,7 +201,7 @@ def run_diagnostics_wizard() -> str:
 
         if any_failed:
             opts.extend([
-                ("auto", "Запустить автоматическую настройку заново"),
+                ("auto", "Запустить быструю настройку заново"),
                 ("settings", "Открыть Настройки"),
                 ("home", "Вернуться в стартовое меню"),
             ])
@@ -205,6 +230,24 @@ def run_diagnostics_wizard() -> str:
                 box_title="ДИАГНОСТИКА",
             )
 
+        if nxt == "start_stopped":
+            if "warp" in stopped_services and not ensure_no_active_foreign_tun():
+                continue
+            if "youtube" in stopped_services and not ensure_no_competitors(allow_own_winws2=False,
+                                                                           interactive_kill=True):
+                continue
+            bundle = discover_bundle_paths()
+            if "youtube" in stopped_services:
+                ok, msg = start_youtube_only(bundle)
+                console.print(f"  [{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+            if "telegram" in stopped_services:
+                ok, msg = start_telegram_only()
+                console.print(f"  [{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+            if "warp" in stopped_services:
+                ok, msg = start_warp_only(modules)
+                console.print(f"  [{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+            continue
+
         if nxt == "report":
             handle_create_diagnostic_report()
             pause_enter(console, "Нажмите Enter для возврата...")
@@ -212,8 +255,8 @@ def run_diagnostics_wizard() -> str:
         if nxt == "open_channel":
             open_channel(direct=False)
             continue
-        if nxt == "warp_ctrl":
-            handle_warp_control_menu()
+        if nxt == "services_ctrl":
+            handle_services_control_menu()
             continue
         if nxt == "switch_sni":
             ok, msg = switch_warp_sni_from_top(console)
