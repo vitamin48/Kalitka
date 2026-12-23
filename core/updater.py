@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from rich.progress import (
@@ -34,12 +37,10 @@ from config.settings import (
     LOCAL_DOMAINS_DISCORD,
     LOCAL_DOMAINS_WARP,
     LOCAL_DOMAINS_YOUTUBE,
-    LOCAL_DOMAINS_YOUTUBE_LEGACY,
     LOCAL_GEOSITE_WARP,
     LOCAL_STRATEGIES_FILE,
     RULESETS_DIR,
     RUNTIME_DOMAINS_DISCORD,
-    RUNTIME_DOMAINS_FILE,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
     RUNTIME_GEOSITE_WARP,
@@ -49,6 +50,7 @@ from config.settings import (
     TG_PROXY_API_URL,
     TG_PROXY_EXE,
     TG_PROXY_ZIP_URL,
+    UPDATE_CACHE_FILE,
     USQUE_API_URL,
     USQUE_EXE,
     ensure_app_dirs,
@@ -60,6 +62,8 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 logger = logging.getLogger(__name__)
+
+UPDATE_CHECK_TTL_SEC = 6 * 3600  # 6 hours cache for GitHub API version checks
 
 
 @dataclass
@@ -87,6 +91,104 @@ def _cleanup_app_tmp(tmp_dir: Path) -> None:
             base_tmp.rmdir()
     except Exception:
         pass
+
+
+def _load_update_cache() -> dict[str, Any]:
+    if not UPDATE_CACHE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(UPDATE_CACHE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.debug("Failed to read update_cache.json: %s", exc)
+        return {}
+
+
+def _save_update_cache(cache: dict[str, Any]) -> None:
+    ensure_app_dirs()
+    payload = json.dumps(cache, ensure_ascii=False, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(APP_DIR),
+                prefix="update_cache_",
+                suffix=".tmp",
+                delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(payload)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, UPDATE_CACHE_FILE)
+    except Exception as exc:
+        logger.debug("Failed to save update_cache.json: %s", exc)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _get_fresh_cache_entry(cache_key: str, ttl_sec: int = UPDATE_CHECK_TTL_SEC) -> dict[str, Any] | None:
+    entry = _load_update_cache().get(cache_key)
+    if not isinstance(entry, dict):
+        return None
+    try:
+        checked_at = float(entry.get("checked_at", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if (time.time() - checked_at) < ttl_sec:
+        return entry
+    return None
+
+
+def _set_cache_entry(cache_key: str, entry: dict[str, Any]) -> None:
+    cache = _load_update_cache()
+    payload = dict(entry)
+    payload["checked_at"] = time.time()
+    cache[cache_key] = payload
+    _save_update_cache(cache)
+
+
+def _extract_sha256_digest(asset: dict[str, Any]) -> str:
+    digest = str(asset.get("digest") or "").strip().lower()
+    if digest.startswith("sha256:"):
+        hex_part = digest.split(":", 1)[1].strip()
+        if re.fullmatch(r"[0-9a-f]{64}", hex_part):
+            return hex_part
+    return ""
+
+
+def _verify_sha256(file_path: Path, expected_hex: str) -> None:
+    hasher = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    actual = hasher.hexdigest().lower()
+    if actual != expected_hex.lower():
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Контрольная сумма SHA-256 не совпала (ожидалось {expected_hex[:12]}..., получено {actual[:12]}...)"
+        )
+    logger.info("SHA-256 verified for %s (%s...)", file_path.name, actual[:12])
+
+
+def _stop_own_binary(exe_name: str) -> None:
+    """Stop our own running instance of exe_name (lazy import to avoid circular import)."""
+    try:
+        from core.orchestrator import stop_app_processes
+
+        stopped = stop_app_processes((exe_name,), retries=1)
+        if stopped:
+            logger.info("Stopped before update: %s", stopped)
+            time.sleep(0.3)
+    except Exception as exc:
+        logger.debug("Could not stop %s before update: %s", exe_name, exc)
 
 
 def _stream_download_with_progress(
@@ -119,18 +221,24 @@ def _stream_download_with_progress(
                         progress.update(task_id, advance=len(chunk))
 
 
-def _sync_single_file(src: Path, dst: Path) -> None:
-    if src.exists():
-        if not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime:
+def _sync_single_file(src: Path, dst: Path, copy_if_missing: bool = False) -> None:
+    if not src.exists():
+        return
+    if copy_if_missing:
+        if not dst.exists():
             shutil.copy2(src, dst)
-            logger.info("Synced %s -> %s", src.name, dst)
+            logger.info("Initialized user file %s -> %s", src.name, dst)
+        return
+    if not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime:
+        shutil.copy2(src, dst)
+        logger.info("Synced %s -> %s", src.name, dst)
 
 
-def discover_bundle_paths() -> BundlePaths | None:
-    if not BUNDLE_DIR.exists():
+def discover_bundle_paths(root_dir: Path = BUNDLE_DIR) -> BundlePaths | None:
+    if not root_dir.exists():
         return None
 
-    winws2_candidates = list(BUNDLE_DIR.rglob("winws2.exe"))
+    winws2_candidates = list(root_dir.rglob("winws2.exe"))
     standalone_exe: Path | None = None
     for cand in winws2_candidates:
         if (cand.parent / "cygwin1.dll").exists():
@@ -142,11 +250,11 @@ def discover_bundle_paths() -> BundlePaths | None:
                 standalone_exe = cand
                 break
     if standalone_exe is None:
-        logger.error("winws2.exe not found inside %s", BUNDLE_DIR)
+        logger.error("winws2.exe not found inside %s", root_dir)
         return None
 
     def _find_lua(filename: str) -> Path | None:
-        matches = list(BUNDLE_DIR.rglob(filename))
+        matches = list(root_dir.rglob(filename))
         if not matches:
             return None
         matches.sort(key=lambda p: (0 if "zapret2" in str(p).lower() else 1, len(str(p))))
@@ -158,11 +266,11 @@ def discover_bundle_paths() -> BundlePaths | None:
     if not (lua_lib and lua_antidpi and lua_auto):
         return None
 
-    bash_matches = [p for p in BUNDLE_DIR.rglob("bash.exe") if "cygwin" in str(p).lower()]
-    bc2_matches = list(BUNDLE_DIR.rglob("blockcheck2.sh"))
+    bash_matches = [p for p in root_dir.rglob("bash.exe") if "cygwin" in str(p).lower()]
+    bc2_matches = list(root_dir.rglob("blockcheck2.sh"))
 
     return BundlePaths(
-        root_dir=BUNDLE_DIR,
+        root_dir=root_dir,
         winws2_exe=standalone_exe,
         lua_lib=lua_lib,
         lua_antidpi=lua_antidpi,
@@ -176,13 +284,10 @@ def sync_runtime_configs() -> tuple[bool, str]:
     ensure_app_dirs()
     state = load_state()
 
-    yt_src = LOCAL_DOMAINS_YOUTUBE if LOCAL_DOMAINS_YOUTUBE.exists() else LOCAL_DOMAINS_YOUTUBE_LEGACY
-    if yt_src.exists():
-        _sync_single_file(yt_src, RUNTIME_DOMAINS_YOUTUBE)
-        _sync_single_file(yt_src, RUNTIME_DOMAINS_FILE)
-
+    _sync_single_file(LOCAL_DOMAINS_YOUTUBE, RUNTIME_DOMAINS_YOUTUBE)
     _sync_single_file(LOCAL_DOMAINS_DISCORD, RUNTIME_DOMAINS_DISCORD)
-    _sync_single_file(LOCAL_DOMAINS_WARP, RUNTIME_DOMAINS_WARP)
+    # Preserve user edits in RUNTIME_DOMAINS_WARP across repo updates
+    _sync_single_file(LOCAL_DOMAINS_WARP, RUNTIME_DOMAINS_WARP, copy_if_missing=True)
     _sync_single_file(LOCAL_GEOSITE_WARP, RUNTIME_GEOSITE_WARP)
     _sync_single_file(LOCAL_STRATEGIES_FILE, RUNTIME_STRATEGIES_FILE)
 
@@ -204,11 +309,11 @@ def sync_runtime_configs() -> tuple[bool, str]:
                     ("domains_warp.txt", RUNTIME_DOMAINS_WARP),
                     ("geosite_warp.json", RUNTIME_GEOSITE_WARP),
             ):
+                if target == RUNTIME_DOMAINS_WARP and target.exists():
+                    continue
                 r = client.get(f"{remote_base}/{fname}")
                 if r.status_code == 200 and r.text.strip():
                     target.write_text(r.text, encoding="utf-8")
-        if RUNTIME_DOMAINS_YOUTUBE.exists():
-            shutil.copy2(RUNTIME_DOMAINS_YOUTUBE, RUNTIME_DOMAINS_FILE)
         save_state(state)
         return True, "Стратегии и списки доменов обновлены с удалённого источника."
     except Exception as exc:
@@ -226,18 +331,26 @@ def check_and_update_bundle(
     existing_paths = discover_bundle_paths()
 
     latest_sha = ""
-    try:
-        with httpx.Client(
-                timeout=10.0,
-                trust_env=False,
-                headers={"User-Agent": "kalitka-updater"},
-                follow_redirects=True,
-        ) as client:
-            resp = client.get(BUNDLE_COMMIT_API)
-            if resp.status_code == 200:
-                latest_sha = str(resp.json().get("sha", ""))
-    except Exception as exc:
-        logger.warning("Failed to check bol-van/zapret-win-bundle commit: %s", exc)
+    cache_key = "bundle_commit"
+    cached = None if (force or existing_paths is None) else _get_fresh_cache_entry(cache_key)
+    if cached is not None:
+        latest_sha = str(cached.get("latest", ""))
+        logger.debug("Using cached bundle commit check: %s", latest_sha[:7] or "<empty>")
+    else:
+        try:
+            with httpx.Client(
+                    timeout=10.0,
+                    trust_env=False,
+                    headers={"User-Agent": "kalitka-updater"},
+                    follow_redirects=True,
+            ) as client:
+                resp = client.get(BUNDLE_COMMIT_API)
+                if resp.status_code == 200:
+                    latest_sha = str(resp.json().get("sha", ""))
+                    if latest_sha:
+                        _set_cache_entry(cache_key, {"latest": latest_sha})
+        except Exception as exc:
+            logger.warning("Failed to check bol-van/zapret-win-bundle commit: %s", exc)
 
     need_download = force or (existing_paths is None) or (bool(latest_sha) and latest_sha != current_sha)
     if not need_download:
@@ -246,8 +359,11 @@ def check_and_update_bundle(
     tmp_dir = _get_app_tmp_dir("bundle_")
     zip_path = tmp_dir / "bundle.zip"
     extract_dir = tmp_dir / "extracted"
+    backup_dir = APP_DIR / "bundle.bak"
 
     try:
+        logger.debug(
+            "zapret-win-bundle master.zip does not expose a release SHA-256 digest; skipping checksum verification.")
         _stream_download_with_progress(BUNDLE_ZIP_URL, zip_path, "Скачиваю zapret-win-bundle", console)
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(extract_dir)
@@ -255,13 +371,34 @@ def check_and_update_bundle(
         subfolders = [p for p in extract_dir.iterdir() if p.is_dir()]
         source_root = subfolders[0] if len(subfolders) == 1 else extract_dir
 
+        if discover_bundle_paths(source_root) is None:
+            raise RuntimeError("Скачанный архив не содержит winws2.exe и обязательных Lua-модулей.")
+
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+        moved_old = False
         if BUNDLE_DIR.exists():
-            shutil.rmtree(BUNDLE_DIR)
-        shutil.move(str(source_root), str(BUNDLE_DIR))
+            _stop_own_binary("winws2.exe")
+            BUNDLE_DIR.rename(backup_dir)
+            moved_old = True
+
+        try:
+            shutil.move(str(source_root), str(BUNDLE_DIR))
+        except Exception:
+            if moved_old and backup_dir.exists() and not BUNDLE_DIR.exists():
+                try:
+                    backup_dir.rename(BUNDLE_DIR)
+                except OSError as restore_exc:
+                    logger.error("Failed to rollback bundle.bak: %s", restore_exc)
+            raise
+        else:
+            if moved_old and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
         paths = discover_bundle_paths()
         if paths is None:
-            raise RuntimeError("Скачанный архив не содержит winws2.exe и обязательных Lua-модулей.")
+            raise RuntimeError("Не удалось инициализировать обновлённый zapret-win-bundle.")
 
         if latest_sha:
             state["bundle_commit"] = latest_sha
@@ -302,25 +439,44 @@ def _update_github_zip_exe(
     current_ver = state.get(state_key, "")
     latest_ver = ""
     download_url = fallback_url
+    expected_sha256 = ""
 
-    try:
-        with httpx.Client(
-                timeout=10.0,
-                trust_env=False,
-                headers={"User-Agent": "kalitka-updater"},
-                follow_redirects=True,
-        ) as client:
-            resp = client.get(api_url)
-            if resp.status_code == 200:
-                data = resp.json()
-                latest_ver = str(data.get("tag_name", ""))
-                for asset in data.get("assets", []):
-                    aname = str(asset.get("name", ""))
-                    if re.search(asset_regex, aname, re.IGNORECASE):
-                        download_url = str(asset.get("browser_download_url") or download_url)
-                        break
-    except Exception as exc:
-        logger.warning("Failed to check %s version: %s", label, exc)
+    cached = None if force else _get_fresh_cache_entry(state_key)
+    use_cache = cached is not None and (dest_exe.exists() or bool(cached.get("download_url")))
+    if use_cache and cached is not None:
+        latest_ver = str(cached.get("latest", ""))
+        download_url = str(cached.get("download_url") or fallback_url)
+        expected_sha256 = str(cached.get("sha256") or "")
+        logger.debug("Using cached release check for %s: %s", label, latest_ver or "<empty>")
+    else:
+        try:
+            with httpx.Client(
+                    timeout=10.0,
+                    trust_env=False,
+                    headers={"User-Agent": "kalitka-updater"},
+                    follow_redirects=True,
+            ) as client:
+                resp = client.get(api_url)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    latest_ver = str(data.get("tag_name", ""))
+                    for asset in data.get("assets", []):
+                        aname = str(asset.get("name", ""))
+                        if re.search(asset_regex, aname, re.IGNORECASE):
+                            download_url = str(asset.get("browser_download_url") or download_url)
+                            expected_sha256 = _extract_sha256_digest(asset)
+                            break
+                    if latest_ver:
+                        _set_cache_entry(
+                            state_key,
+                            {
+                                "latest": latest_ver,
+                                "download_url": download_url,
+                                "sha256": expected_sha256,
+                            },
+                        )
+        except Exception as exc:
+            logger.warning("Failed to check %s version: %s", label, exc)
 
     need_download = force or (not dest_exe.exists()) or (bool(latest_ver) and latest_ver != current_ver)
     if not need_download:
@@ -334,9 +490,15 @@ def _update_github_zip_exe(
     tmp_dir = _get_app_tmp_dir(f"{exe_name.replace('.exe', '')}_")
     zip_path = tmp_dir / "pkg.zip"
     extract_dir = tmp_dir / "extracted"
+    tmp_exe: Path | None = None
 
     try:
         _stream_download_with_progress(download_url, zip_path, f"Скачиваю {label} ({latest_ver or 'latest'})", console)
+        if expected_sha256:
+            _verify_sha256(zip_path, expected_sha256)
+        else:
+            logger.debug("No SHA-256 digest provided by GitHub API for %s; skipping checksum verification.", label)
+
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(extract_dir)
 
@@ -344,7 +506,13 @@ def _update_github_zip_exe(
         if not found:
             raise RuntimeError(f"В архиве не найден {exe_name}")
 
-        shutil.copy2(found, dest_exe)
+        tmp_exe = dest_exe.with_suffix(".exe.tmp")
+        shutil.copy2(found, tmp_exe)
+        if dest_exe.exists():
+            _stop_own_binary(exe_name)
+        os.replace(tmp_exe, dest_exe)
+        tmp_exe = None
+
         if latest_ver:
             state[state_key] = latest_ver
             save_state(state)
@@ -352,6 +520,11 @@ def _update_github_zip_exe(
         return True, f"{label} обновлён ({latest_ver or 'latest'}).", dest_exe
     except Exception as exc:
         logger.exception("%s download failed: %s", label, exc)
+        if tmp_exe is not None:
+            try:
+                tmp_exe.unlink(missing_ok=True)
+            except OSError:
+                pass
         if dest_exe.exists():
             return False, f"Ошибка обновления {label} ({exc}), используется локальная версия.", dest_exe
         return False, f"Не удалось скачать {label} ({exc}).", None

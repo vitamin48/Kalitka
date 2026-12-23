@@ -4,48 +4,56 @@
       "id": "russia_inside",
       "name": "Общий список заблокированных в РФ (itdoginfo russia_inside)",
       "url": "https://github.com/itdoginfo/allow-domains/releases/latest/download/russia_inside.srs",
+      "dns_safe": true,
       "default": true
     },
     {
       "id": "meta",
       "name": "Meta: Instagram, Facebook, Threads (домены + подсети)",
       "url": "https://github.com/itdoginfo/allow-domains/releases/latest/download/meta.srs",
+      "dns_safe": false,
       "default": true
     },
     {
       "id": "whatsapp",
       "name": "WhatsApp (geosite)",
       "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-whatsapp.srs",
+      "dns_safe": true,
       "default": true
     },
     {
       "id": "twitter",
       "name": "X / Twitter (домены + подсети)",
       "url": "https://github.com/itdoginfo/allow-domains/releases/latest/download/twitter.srs",
+      "dns_safe": false,
       "default": true
     },
     {
       "id": "instagram",
       "name": "Instagram (отдельный SagerNet geosite)",
       "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-instagram.srs",
+      "dns_safe": true,
       "default": false
     },
     {
       "id": "facebook",
       "name": "Facebook (отдельный SagerNet geosite)",
       "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-facebook.srs",
+      "dns_safe": true,
       "default": false
     },
     {
       "id": "discord",
       "name": "Discord через WARP (если НЕ включён Discord в Zapret 2)",
       "url": "https://github.com/itdoginfo/allow-domains/releases/latest/download/discord.srs",
+      "dns_safe": false,
       "default": false
     },
     {
       "id": "youtube",
       "name": "YouTube через WARP (если НЕ включён YouTube в Zapret 2)",
       "url": "https://github.com/itdoginfo/allow-domains/releases/latest/download/youtube.srs",
+      "dns_safe": true,
       "default": false
     }
   ]

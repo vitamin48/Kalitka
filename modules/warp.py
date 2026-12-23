@@ -11,6 +11,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 from config.settings import (
+    APP_DIR,
     RUNTIME_DOMAINS_YOUTUBE,
     USQUE_EXE,
     USQUE_LOG_FILE,
@@ -133,8 +134,33 @@ def _run_usque_register(timeout_sec: int = 12) -> bool:
         return False
 
 
+def _lazy_fetch_bundle_for_warp_reg(console: Console) -> BundlePaths | None:
+    """Download zapret-win-bundle (with Defender exclusion) only when direct WARP registration fails."""
+    from core.security_check import add_defender_exclusion, get_security_status
+    from core.updater import check_and_update_bundle, discover_bundle_paths
+
+    existing = discover_bundle_paths()
+    if existing is not None:
+        return existing
+
+    sec = get_security_status()
+    if sec.defender_realtime and sec.app_dir_excluded is False:
+        ok, msg = add_defender_exclusion(APP_DIR)
+        if ok:
+            logger.info("Auto-added Windows Defender exclusion for %s", APP_DIR)
+            console.print(
+                f"  [green][OK][/green] Папка [bold]{APP_DIR}[/bold] автоматически добавлена в исключения Защитника Windows (удаляется при полном удалении).")
+        else:
+            logger.warning("Auto-add Defender exclusion failed: %s", msg)
+            console.print(f"  [yellow][!][/yellow] Не удалось автоматически добавить исключение Защитника: {msg}")
+
+    upd_ok, upd_msg, bundle = check_and_update_bundle(force=False, console=console)
+    console.print(f"  [{'green' if upd_ok else 'red'}]{upd_msg}[/{'green' if upd_ok else 'red'}]")
+    return bundle
+
+
 def ensure_warp_registered(bundle: BundlePaths | None, console: Console) -> bool:
-    """Register WARP config.json: direct -> free bypass via winws2.exe -> manual VPN prompt fallback."""
+    """Register WARP config.json: direct -> lazy winws2.exe bypass -> manual VPN prompt fallback."""
     if WARP_CONFIG_FILE.exists():
         console.print("[green][OK][/green] Найден сохранённый конфиг Cloudflare WARP.")
         return True
@@ -148,9 +174,12 @@ def ensure_warp_registered(bundle: BundlePaths | None, console: Console) -> bool
         console.print("[green][OK] Регистрация WARP выполнена напрямую![/green]")
         return True
 
+    console.print(
+        "[yellow][!] Прямой доступ к api.cloudflareclient.com заблокирован. Пробую бесплатный обход через winws2.exe...[/yellow]")
+    if bundle is None:
+        bundle = _lazy_fetch_bundle_for_warp_reg(console)
+
     if bundle is not None:
-        console.print(
-            "[yellow][!] Прямой доступ к api.cloudflareclient.com заблокирован. Пробую бесплатный обход через winws2.exe...[/yellow]")
         engine = Winws2Engine(bundle)
         for name, tcp_args in REG_STRATEGIES:
             console.print(f"  [*] winws2 [{name}] ...")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import time
 from pathlib import Path
 
 from config.settings import (
@@ -14,6 +15,8 @@ from config.settings import (
     SINGBOX_EXE,
     SINGBOX_LOG_FILE,
 )
+from core.dns_helper import DOH_PROVIDERS, probe_working_doh_provider
+from core.updater import load_geosite_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,36 @@ TELEGRAM_IP_CIDRS = [
     "185.76.151.0/24",
 ]
 
+RUSSIAN_TLDS = [".ru", ".su", ".xn--p1ai"]
+
+_DNS_PROVIDER_CACHE_TTL_SEC = 600.0
+_cached_dns_provider: tuple[float, str] | None = None
+
+
+def _resolve_direct_doh_server(preferred_provider: str | None = None) -> dict:
+    """Pick a responsive DoH server (Google 8.8.8.8 with Cloudflare 1.1.1.1 fallback)."""
+    global _cached_dns_provider
+
+    provider = preferred_provider if preferred_provider in DOH_PROVIDERS else None
+    if provider is None:
+        now = time.monotonic()
+        if _cached_dns_provider is not None and (now - _cached_dns_provider[0]) < _DNS_PROVIDER_CACHE_TTL_SEC:
+            provider = _cached_dns_provider[1]
+        else:
+            probed = probe_working_doh_provider("www.youtube.com")
+            provider = probed[0] if probed else "google"
+            _cached_dns_provider = (now, provider)
+            logger.info("sing-box dns-direct provider selected: %s", provider)
+
+    primary_ip = DOH_PROVIDERS[provider]["servers"][0]
+    return {
+        "type": "https",
+        "tag": "dns-direct",
+        "server": primary_ip,
+        "server_port": 443,
+        "path": "/dns-query",
+    }
+
 
 def read_domain_list(path: Path) -> list[str]:
     if not path.exists():
@@ -59,15 +92,17 @@ def read_domain_list(path: Path) -> list[str]:
     return items
 
 
-def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
+def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: str | None = None) -> dict:
     """
     Build unified sing-box 1.12+ TUN configuration:
-    - RU domains, private IPs, own bypass executables -> direct
+    - Own bypass executables -> direct (placed ABOVE hijack-dns to avoid DNS interception)
+    - RU domains, private IPs -> direct (and RU TLDs pinned to dns-direct before FakeIP)
     - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
     - Telegram web domains (telegram.org, t.me, tdesktop.com, etc.) -> ALWAYS via warp-out when WARP is enabled
     - Telegram + WARP -> UDP calls from Telegram go to warp-out (TCP stays on tg-ws-proxy)
     - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
-    - Selected local .srs rule_sets + domains_warp.txt -> warp-out (usque SOCKS5)
+    - Selected local .srs rule_sets -> warp-out (only domain-only rule_sets are added to dns.rules for FakeIP)
+    - domains_warp.txt -> warp-out + FakeIP
     """
     warp_socks_port = int(state.get("warp_socks_port") or 1080)
     selected_geosites = list(state.get("warp_geosites") or [])
@@ -77,35 +112,47 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
     if "discord" in enabled_modules and "discord" in selected_geosites:
         selected_geosites.remove("discord")
 
+    catalog_map = {str(item.get("id")): item for item in load_geosite_catalog() if item.get("id")}
     warp_domains = read_domain_list(RUNTIME_DOMAINS_WARP)
     yt_domains = read_domain_list(RUNTIME_DOMAINS_YOUTUBE) if "youtube" in enabled_modules else []
     dc_domains = read_domain_list(RUNTIME_DOMAINS_DISCORD) if "discord" in enabled_modules else []
 
     rule_sets: list[dict] = []
     active_rule_tags: list[str] = []
+    dns_safe_rule_tags: list[str] = []
     for cid in selected_geosites:
         srs_path = RULESETS_DIR / f"{cid}.srs"
         if srs_path.exists() and srs_path.stat().st_size > 32:
+            tag = f"rs-{cid}"
             rule_sets.append({
                 "type": "local",
-                "tag": f"rs-{cid}",
+                "tag": tag,
                 "format": "binary",
                 "path": str(srs_path),
             })
-            active_rule_tags.append(f"rs-{cid}")
+            active_rule_tags.append(tag)
+            meta = catalog_map.get(cid) or {}
+            # Skip mixed domain+ip_cidr rule-sets in dns.rules to avoid FakeIP matching quirks
+            if meta.get("dns_safe", True):
+                dns_safe_rule_tags.append(tag)
+            else:
+                logger.debug("Skipping mixed rule-set '%s' in dns.rules (kept in route.rules)", cid)
 
-    dns_rules: list[dict] = []
+    dns_rules: list[dict] = [
+        # Keep Russian TLDs on real DNS before FakeIP rules
+        {"domain_suffix": RUSSIAN_TLDS, "server": "dns-direct"},
+    ]
     route_rules: list[dict] = [
         {"action": "sniff"},
-        {"protocol": "dns", "action": "hijack-dns"},
-        {"ip_is_private": True, "outbound": "direct"},
-        # Critical anti-loop rule: keep our own binaries outside sing-box TUN
+        # Critical anti-loop rule: keep our own binaries (and their DNS queries) outside sing-box TUN
         {
             "process_name": ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"],
             "outbound": "direct",
         },
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"ip_is_private": True, "outbound": "direct"},
         # Keep Russian TLDs direct
-        {"domain_suffix": [".ru", ".su", ".xn--p1ai"], "outbound": "direct"},
+        {"domain_suffix": RUSSIAN_TLDS, "outbound": "direct"},
     ]
 
     if yt_domains:
@@ -156,7 +203,8 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
 
     if active_rule_tags:
         route_rules.append({"rule_set": active_rule_tags, "outbound": "warp-out"})
-        dns_rules.append({"rule_set": active_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+    if dns_safe_rule_tags:
+        dns_rules.append({"rule_set": dns_safe_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
     if warp_domains:
         route_rules.append({"domain_suffix": warp_domains, "outbound": "warp-out"})
@@ -170,13 +218,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
         },
         "dns": {
             "servers": [
-                {
-                    "type": "https",
-                    "tag": "dns-direct",
-                    "server": "8.8.8.8",
-                    "server_port": 443,
-                    "path": "/dns-query",
-                },
+                _resolve_direct_doh_server(preferred_provider=dns_provider),
                 {
                     "type": "fakeip",
                     "tag": "dns-fakeip",
@@ -219,8 +261,8 @@ def build_singbox_config(state: dict, enabled_modules: list[str]) -> dict:
     return config
 
 
-def write_singbox_config(state: dict, enabled_modules: list[str]) -> Path:
-    cfg = build_singbox_config(state, enabled_modules)
+def write_singbox_config(state: dict, enabled_modules: list[str], dns_provider: str | None = None) -> Path:
+    cfg = build_singbox_config(state, enabled_modules, dns_provider=dns_provider)
     SINGBOX_CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     logger.info("Wrote sing-box config to %s", SINGBOX_CONFIG_FILE)
     return SINGBOX_CONFIG_FILE

@@ -72,19 +72,32 @@ def build_tg_proxy_args(state: dict, with_log_file: bool = False) -> list[str]:
 
 
 def _find_working_cf_domains(console: Console | None = None) -> list[str]:
-    if console:
-        console.print(
-            "[cyan][*] Прямой WS к Telegram недоступен — проверяю резервные CF-домены (таймаут 2 сек)...[/cyan]")
     domains: list[str] = []
+    cmd = [str(TG_PROXY_EXE), "--check", "--default-domains", "--ws-connect-timeout", "2"]
     try:
-        res = subprocess.run(
-            [str(TG_PROXY_EXE), "--check", "--default-domains", "--ws-connect-timeout", "2"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=90,
-        )
+        if console is not None:
+            with console.status(
+                    "[cyan]Прямой WS недоступен — проверяю резервные CF-домены Telegram (до 90 сек)...[/cyan]",
+                    spinner="dots",
+            ):
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                )
+        else:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+            )
+
         for raw in (res.stdout + "\n" + res.stderr).splitlines():
             if "OK" in raw and not re.search(r"(?i)(FAIL|ERROR|WARN|timed out|refused)", raw):
                 for m in re.finditer(r"(?<![\w.-])(?:[a-zA-Z0-9-]*[a-zA-Z][a-zA-Z0-9-]*\.)+[a-zA-Z]{2,}(?![\w.-])",
@@ -109,6 +122,19 @@ def configure_telegram_module(console: Console) -> tuple[bool, str]:
     state = load_state()
     secret = get_or_create_tg_secret()
     saved_port = int(state.get("tg_port") or 1443)
+
+    # Stop our own running proxy first so reconfiguring keeps the saved port instead of bumping 1443 -> 1444
+    if not _is_port_free(saved_port):
+        try:
+            from core.orchestrator import stop_app_processes
+
+            stopped = stop_app_processes(("tg-ws-proxy.exe",), retries=1)
+            if stopped:
+                logger.info("Stopped existing tg-ws-proxy before reconfiguration: %s", stopped)
+                time.sleep(0.3)
+        except Exception as exc:
+            logger.debug("Could not stop existing tg-ws-proxy: %s", exc)
+
     port = saved_port if _is_port_free(saved_port) else get_free_tg_port(1443)
 
     console.print("[cyan][*] Проверяю прямой WebSocket-маршрут до Telegram (DC2 / DC4)...[/cyan]")
