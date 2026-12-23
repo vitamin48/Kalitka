@@ -29,6 +29,11 @@ def load_strategies(strategies_file: Path) -> list[dict]:
     return items
 
 
+def _is_network_or_dns_drop(err: str) -> bool:
+    low = (err or "").lower()
+    return any(tok in low for tok in ("getaddrinfo failed", "11001", "10051", "отключенной сети"))
+
+
 def pick_best_strategy(
         bundle: BundlePaths,
         domains_file: Path,
@@ -95,6 +100,15 @@ def pick_best_strategy(
             )
         else:
             console.print(f"  [red][FAIL][/red] {res.error}")
+            if _is_network_or_dns_drop(res.error):
+                recheck_ok, _, recheck_err = check_system_dns("www.youtube.com")
+                if not recheck_ok:
+                    console.print(
+                        "\n[bold red][!] Сеть или системный DNS отвалились во время перебора — останавливаю тест.[/bold red]"
+                    )
+                    console.print(f"[yellow]Детали: {recheck_err}[/yellow]")
+                    logger.warning("Aborting strategy benchmark due to mid-run network/DNS failure: %s", recheck_err)
+                    break
 
     table = Table(title="Результаты глубокого теста стратегий YouTube", show_lines=True)
     table.add_column("Стратегия", style="cyan")

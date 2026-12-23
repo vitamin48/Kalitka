@@ -71,6 +71,7 @@ class DnsDiagnostic:
     doh_ips: list[str] = field(default_factory=list)
     doh_provider: str = ""
     is_spoofed: bool = False
+    dns_blocked: bool = False
     error: str = ""
 
 
@@ -179,7 +180,7 @@ def _get_active_dns_servers_summary() -> str:
 
 
 def diagnose_youtube_dns(host: str = "www.youtube.com") -> DnsDiagnostic:
-    """Resolve host via system DNS and cross-check against DoH to detect ISP DNS spoofing/hijacking."""
+    """Resolve host via system DNS and cross-check against DoH to detect ISP DNS spoofing or blocking."""
     diag = DnsDiagnostic()
 
     try:
@@ -189,8 +190,23 @@ def diagnose_youtube_dns(host: str = "www.youtube.com") -> DnsDiagnostic:
         diag.system_ips = ipv4s or all_ips
     except socket.gaierror as exc:
         dns_details = _get_active_dns_servers_summary()
+        doh_res = probe_working_doh_provider(host=host)
+        if doh_res:
+            diag.doh_provider, diag.doh_ips = doh_res
+            diag.dns_blocked = True
+            diag.error = (
+                    f"Системный DNS не разрешает {host} ({exc}), "
+                    f"но через DoH ({diag.doh_provider}) домен доступен: {', '.join(diag.doh_ips[:2])}"
+                    + (f" | Активные DNS: {dns_details}" if dns_details else "")
+            )
+            logger.warning(
+                "System DNS failed for %s (%s), but DoH (%s) resolved -> %s | %s",
+                host, exc, diag.doh_provider, diag.doh_ips, dns_details,
+            )
+            return diag
+
         diag.error = f"{exc}" + (f" | Активные DNS: {dns_details}" if dns_details else "")
-        logger.error("System DNS failed for %s: %s", host, diag.error)
+        logger.error("System DNS failed for %s (DoH also unreachable): %s", host, diag.error)
         return diag
 
     # Note: 198.18.x.x is expected when sing-box FakeIP TUN is already running

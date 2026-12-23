@@ -155,8 +155,13 @@ def ensure_dns_ready() -> bool:
         console.print(f"[green][OK][/green] Системный DNS чист: www.youtube.com -> {', '.join(diag.system_ips[:2])}")
         return True
 
-    if diag.is_spoofed:
-        console.print("\n[bold red][!] ОБНАРУЖЕНА ПОДМЕНА DNS (DNS HIJACKING)![/bold red]")
+    if diag.is_spoofed or diag.dns_blocked:
+        header = (
+            "[bold red][!] ОБНАРУЖЕНА ПОДМЕНА DNS (DNS HIJACKING)![/bold red]"
+            if diag.is_spoofed
+            else "[bold red][!] СИСТЕМНЫЙ DNS БЛОКИРУЕТ ИЛИ НЕ РАЗРЕШАЕТ www.youtube.com![/bold red]"
+        )
+        console.print(f"\n{header}")
         console.print(f"[yellow]{diag.error}[/yellow]")
         adapter = detect_active_physical_adapter()
         doh_choice = diag.doh_provider
@@ -174,7 +179,7 @@ def ensure_dns_ready() -> bool:
                 time.sleep(1.0)
                 diag2 = diagnose_youtube_dns("www.youtube.com")
                 if diag2.ok:
-                    console.print(f"[green][OK][/green] Подмена DNS устранена: {', '.join(diag2.system_ips[:2])}")
+                    console.print(f"[green][OK][/green] DNS исправлен через DoH: {', '.join(diag2.system_ips[:2])}")
                     return True
         return confirm_menu("Продолжить без исправления DNS?", default=False, console=console)
 

@@ -44,6 +44,16 @@ logger = logging.getLogger(__name__)
 
 OUR_BINARIES = ("winws2.exe", "tg-ws-proxy.exe", "usque.exe", "sing-box.exe")
 ALL_APP_BINARIES = (*OUR_BINARIES, "deno.exe")
+_WINDIVERT_USERS = {
+    "winws.exe",
+    "winws2.exe",
+    "goodbyedpi.exe",
+    "zapret.exe",
+    "zapret2ui.exe",
+    "byedpi.exe",
+    "ciadpi.exe",
+    "spoofdpi.exe",
+}
 
 
 @dataclass
@@ -173,6 +183,34 @@ def _stop_targets(targets: tuple[str, ...]) -> list[str]:
     return stopped
 
 
+def _release_idle_windivert() -> None:
+    """Stop WinDivert driver after stopping our winws2.exe if no other DPI bypass process is running."""
+    time.sleep(0.25)
+    for proc in psutil.process_iter(["name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in _WINDIVERT_USERS:
+                return
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    for drv in ("WinDivert", "WinDivert14"):
+        try:
+            q = subprocess.run(
+                ["sc.exe", "query", drv],
+                capture_output=True,
+                text=True,
+                encoding="cp866",
+                errors="replace",
+                timeout=5,
+            )
+            if q.returncode == 0 and "RUNNING" in q.stdout.upper():
+                subprocess.run(["sc.exe", "stop", drv], capture_output=True, timeout=8)
+                logger.info("Released idle %s driver after stopping winws2.exe", drv)
+        except Exception as exc:
+            logger.debug("Could not stop idle %s driver: %s", drv, exc)
+
+
 def stop_app_processes(targets: tuple[str, ...] = ALL_APP_BINARIES, retries: int = 2) -> list[str]:
     """Safely terminate/kill only processes whose executable resides inside APP_DIR."""
     stopped: list[str] = []
@@ -190,6 +228,8 @@ def stop_all_combine_processes() -> list[str]:
     stopped = _stop_targets(("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe"))
     if any("sing-box.exe" in s for s in stopped):
         _wait_adapter_gone("kalitka-tun", timeout_sec=6.0)
+    if any("winws2.exe" in s for s in stopped):
+        _release_idle_windivert()
     return stopped
 
 
@@ -261,7 +301,10 @@ def is_warp_fully_up() -> bool:
 
 def stop_youtube_only() -> list[str]:
     logger.info("Stopping YouTube (winws2.exe)...")
-    return _stop_targets(("winws2.exe",))
+    stopped = _stop_targets(("winws2.exe",))
+    if stopped:
+        _release_idle_windivert()
+    return stopped
 
 
 def start_youtube_only(bundle: BundlePaths | None = None) -> tuple[bool, str]:
