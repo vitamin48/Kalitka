@@ -284,7 +284,8 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
             "outbounds": geo_tags,
             "url": "https://www.gstatic.com/generate_204",
             "interval": "10m",
-            "tolerance": 150,
+            # Higher tolerance keeps Google/AI sessions sticky on one node instead of bouncing IPs
+            "tolerance": 500,
             "idle_timeout": "30m",
         })
         outbounds.extend(geo_outbounds)

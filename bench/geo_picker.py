@@ -199,6 +199,16 @@ def _probe_ping(item: GeoNodeResult) -> GeoNodeResult:
     return item
 
 
+def _has_google_captcha_or_block(url_low: str, body_low: str) -> str:
+    if "/sorry/" in url_low or "captcha-form" in body_low or "g-recaptcha" in body_low:
+        return "капча /sorry/"
+    if "unusual traffic" in body_low or "подозрительный трафик" in body_low:
+        return "капча (подозрительный трафик)"
+    if "available_regions" in url_low or "unsupported" in url_low or "not available in your country" in body_low:
+        return "регион не поддерживается"
+    return ""
+
+
 def _probe_geoblock(item: GeoNodeResult, blacklist: set[str]) -> GeoNodeResult:
     proxy_url = f"socks5://127.0.0.1:{item.port}"
     try:
@@ -235,16 +245,18 @@ def _probe_geoblock(item: GeoNodeResult, blacklist: set[str]) -> GeoNodeResult:
                 item.geo_reason = f"AI API HTTP {api_resp.status_code} ({loc})"
                 return item
 
-            # 3) Lightweight reachability check on aistudio.google.com
+            # 3) Reachability + region check on aistudio.google.com
             st_resp = client.get("https://aistudio.google.com/")
-            final_url = str(st_resp.url).lower()
-            st_body_low = (st_resp.text or "")[:8000].lower()
-            if (
-                    "available_regions" in final_url
-                    or "unsupported" in final_url
-                    or "not available in your country" in st_body_low
-            ):
-                item.geo_reason = f"aistudio недоступен ({loc})"
+            st_reason = _has_google_captcha_or_block(str(st_resp.url).lower(), (st_resp.text or "")[:16384].lower())
+            if st_reason:
+                item.geo_reason = f"AI Studio {st_reason} ({loc})"
+                return item
+
+            # 4) Strict /sorry/ captcha & geoblock check on gemini.google.com (filters dirty shared IPs)
+            gm_resp = client.get("https://gemini.google.com/")
+            gm_reason = _has_google_captcha_or_block(str(gm_resp.url).lower(), (gm_resp.text or "")[:16384].lower())
+            if gm_reason:
+                item.geo_reason = f"Gemini {gm_reason} ({loc})"
                 return item
 
             item.geo_ok = True
@@ -378,7 +390,7 @@ def run_geo_picker(
     """
     Download & parse subscription/keys, then run 3-stage parallel filtering inside temporary sing-box instances:
       1) Ping (generate_204, timeout 5s)
-      2) Geoblock (country not in blacklist + Google AI Studio/Gemini API check)
+      2) Geoblock (country not in blacklist + Google AI Studio / Gemini /sorry/ captcha check)
       3) Download speed (~1 MB)
     Saves top-15 winners atomically to geo_outbounds.json.
     """
@@ -417,9 +429,16 @@ def run_geo_picker(
 
     try:
         chunks = [parsed.nodes[i:i + CHUNK_SIZE] for i in range(0, len(parsed.nodes), CHUNK_SIZE)]
+        if console and len(chunks) > 1:
+            console.print(
+                f"[dim]Для стабильности проверки {len(parsed.nodes)} узлов разбиты на {len(chunks)} групп(ы) по {CHUNK_SIZE} шт.[/dim]"
+            )
+
         for c_idx, chunk in enumerate(chunks, start=1):
             if console and len(chunks) > 1:
-                console.print(f"\n[bold white]--- Пакет {c_idx}/{len(chunks)} ({len(chunk)} узлов) ---[/bold white]")
+                console.print(
+                    f"\n[bold white]--- Группа проверки {c_idx}/{len(chunks)} ({len(chunk)} из {len(parsed.nodes)} узлов) ---[/bold white]"
+                )
 
             ports = _find_free_ports(len(chunk), start_port=20100)
             if len(ports) < len(chunk):
@@ -484,12 +503,12 @@ def run_geo_picker(
                 if not ping_ok_items:
                     continue
 
-                # Stage 2: Geoblock (country + Google AI Studio / Gemini)
+                # Stage 2: Geoblock (country + Google AI Studio + Gemini /sorry/ captcha)
                 geo_ok_items: list[GeoNodeResult] = []
                 done_cnt = 0
                 if console:
                     console.print(
-                        f"\n[cyan]Этап 2/3: Проверка геоблока и Google AI Studio ({len(ping_ok_items)} узлов, "
+                        f"\n[cyan]Этап 2/3: Проверка геоблока, AI Studio и капчи Gemini ({len(ping_ok_items)} узлов, "
                         f"исключаем {', '.join(sorted(blacklist))})...[/cyan]"
                     )
                 with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(ping_ok_items))) as pool:
@@ -513,7 +532,7 @@ def run_geo_picker(
                 total_geo_ok += len(geo_ok_items)
                 if console:
                     console.print(
-                        f"[bold]Итого Этап 2:[/bold] прошли геоблок [green]{len(geo_ok_items)}[/green] из {len(ping_ok_items)}."
+                        f"[bold]Итого Этап 2:[/bold] прошли геоблок и капчу [green]{len(geo_ok_items)}[/green] из {len(ping_ok_items)}."
                     )
                 if not geo_ok_items:
                     continue
@@ -564,7 +583,8 @@ def run_geo_picker(
     if console:
         console.print()
         if top:
-            table = Table(title=f"Топ-{len(top)} серверов для Геоблока (AI Studio / OpenAI / Claude)", show_lines=False)
+            table = Table(title=f"Топ-{len(top)} серверов для Геоблока (AI Studio / Gemini / OpenAI / Claude)",
+                          show_lines=False)
             table.add_column("#", justify="right", style="dim")
             table.add_column("Протокол", style="cyan")
             table.add_column("Страна", justify="center")
@@ -585,7 +605,7 @@ def run_geo_picker(
             console.print("[yellow][!] Ни один сервер не прошёл все 3 этапа проверки.[/yellow]")
 
     if not top:
-        return False, [], f"Ни один сервер не прошёл отбор (живых: {total_ping_ok}, геоблок OK: {total_geo_ok})."
+        return False, [], f"Ни один сервер не прошёл отбор (живых: {total_ping_ok}, геоблок/капча OK: {total_geo_ok})."
 
     if save_on_success:
         _save_geo_outbounds_atomic(top)
@@ -595,4 +615,4 @@ def run_geo_picker(
         st["geo_last_total_count"] = len(parsed.nodes)
         save_state(st)
 
-    return True, top, f"Отобрано топ-{len(top)} быстрых серверов (живых: {total_ping_ok}, геоблок OK: {total_geo_ok})."
+    return True, top, f"Отобрано топ-{len(top)} быстрых серверов (живых: {total_ping_ok}, геоблок/капча OK: {total_geo_ok})."

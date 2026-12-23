@@ -28,7 +28,7 @@ def show_geo_warning() -> None:
     console.print(Panel(
         "[bold yellow]ВАЖНО О МОДУЛЕ «ГЕОБЛОК / СВОЯ ПОДПИСКА»[/bold yellow]\n\n"
         "• Через этот маршрут идут [bold]СТРОГО домены из белого списка[/bold] "
-        f"([cyan]{RUNTIME_DOMAINS_GEO.name}[/cyan]: AI Studio, OpenAI, Claude, Notion и др.).\n"
+        f"([cyan]{RUNTIME_DOMAINS_GEO.name}[/cyan]: AI Studio, Gemini, OpenAI, Claude, Notion и др.).\n"
         "• Российские сайты, банки, Госуслуги и остальной интернет [bold]НЕ[/bold] проходят через эту подписку.\n"
         "• Если вы используете [bold]публичную[/bold] бесплатную подписку — помните, что её выходными серверами "
         "управляют неизвестные лица. Используйте на свой страх и риск; для важных аккаунтов лучше завести "
@@ -161,6 +161,10 @@ def _offer_reload_singbox(modules: list[str]) -> None:
     ):
         ok, msg = restart_singbox_only(modules)
         console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+        if ok:
+            console.print(
+                "[dim]Подождите 10–15 сек, пока sing-box (urltest) выберет рабочий узел — статус виден в «Диагностике».[/dim]"
+            )
 
 
 def run_geo_setup_flow(modules: list[str], ask_sources: bool = True) -> bool:
@@ -193,6 +197,9 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True) -> bool:
     sb_ok, sb_msg = validate_singbox_config(cfg_path)
     if sb_ok:
         console.print("[green][OK] Конфигурация sing-box с узлами Геоблока проверена успешно![/green]")
+        console.print(
+            "[dim]После запуска подождите 10–15 сек, пока urltest выберет лучший узел; для браузера может понадобиться полностью перезапустить вкладку AI Studio / Gemini.[/dim]"
+        )
     else:
         console.print(f"[red]Ошибка проверки sing-box: {sb_msg}[/red]")
         return False

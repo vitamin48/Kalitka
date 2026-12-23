@@ -236,6 +236,46 @@ def _sync_single_file(src: Path, dst: Path, copy_if_missing: bool = False) -> No
         logger.info("Synced %s -> %s", src.name, dst)
 
 
+def _merge_missing_domain_text(src_text: str, dst: Path) -> None:
+    """Append newly added default domains into an existing user list without deleting user lines."""
+    if not dst.exists():
+        dst.write_text(src_text, encoding="utf-8")
+        logger.info("Initialized user domain list %s", dst)
+        return
+
+    existing_raw = dst.read_text(encoding="utf-8", errors="replace")
+    existing_set: set[str] = set()
+    for raw in existing_raw.splitlines():
+        ln = raw.strip().lower()
+        if ln and not ln.startswith("#"):
+            existing_set.add(ln)
+
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+    for raw in src_text.splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        low = ln.lower()
+        if low not in existing_set and low not in seen_missing:
+            seen_missing.add(low)
+            missing.append(ln)
+
+    if not missing:
+        return
+
+    prefix = "" if (not existing_raw or existing_raw.endswith("\n")) else "\n"
+    addition = prefix + "\n# Автодобавлено при обновлении Kalitka\n" + "\n".join(missing) + "\n"
+    dst.write_text(existing_raw + addition, encoding="utf-8")
+    logger.info("Merged %d new default domain(s) into %s: %s", len(missing), dst.name, ", ".join(missing))
+
+
+def _merge_missing_domains(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    _merge_missing_domain_text(src.read_text(encoding="utf-8", errors="replace"), dst)
+
+
 def discover_bundle_paths(root_dir: Path = BUNDLE_DIR) -> BundlePaths | None:
     if not root_dir.exists():
         return None
@@ -288,9 +328,9 @@ def sync_runtime_configs() -> tuple[bool, str]:
 
     _sync_single_file(LOCAL_DOMAINS_YOUTUBE, RUNTIME_DOMAINS_YOUTUBE)
     _sync_single_file(LOCAL_DOMAINS_DISCORD, RUNTIME_DOMAINS_DISCORD)
-    # Preserve user edits in RUNTIME_DOMAINS_WARP and RUNTIME_DOMAINS_GEO across repo updates
+    # Preserve user edits in RUNTIME_DOMAINS_WARP; safely append new defaults to RUNTIME_DOMAINS_GEO
     _sync_single_file(LOCAL_DOMAINS_WARP, RUNTIME_DOMAINS_WARP, copy_if_missing=True)
-    _sync_single_file(LOCAL_DOMAINS_GEO, RUNTIME_DOMAINS_GEO, copy_if_missing=True)
+    _merge_missing_domains(LOCAL_DOMAINS_GEO, RUNTIME_DOMAINS_GEO)
     _sync_single_file(LOCAL_GEOSITE_WARP, RUNTIME_GEOSITE_WARP)
     _sync_single_file(LOCAL_STRATEGIES_FILE, RUNTIME_STRATEGIES_FILE)
 
@@ -313,11 +353,14 @@ def sync_runtime_configs() -> tuple[bool, str]:
                     ("domains_geo.txt", RUNTIME_DOMAINS_GEO),
                     ("geosite_warp.json", RUNTIME_GEOSITE_WARP),
             ):
-                if target in (RUNTIME_DOMAINS_WARP, RUNTIME_DOMAINS_GEO) and target.exists():
+                if target == RUNTIME_DOMAINS_WARP and target.exists():
                     continue
                 r = client.get(f"{remote_base}/{fname}")
                 if r.status_code == 200 and r.text.strip():
-                    target.write_text(r.text, encoding="utf-8")
+                    if target == RUNTIME_DOMAINS_GEO:
+                        _merge_missing_domain_text(r.text, target)
+                    else:
+                        target.write_text(r.text, encoding="utf-8")
         save_state(state)
         return True, "Стратегии и списки доменов обновлены с удалённого источника."
     except Exception as exc:
