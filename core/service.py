@@ -9,16 +9,17 @@ from pathlib import Path
 
 from config.settings import (
     APP_DIR,
-    SERVICE_DESCRIPTION,
-    SERVICE_DISPLAY_NAME,
     SERVICE_NAME,
     shutdown_logging,
 )
-from core.engine import build_winws2_args
-from core.orchestrator import remove_combine_autostart, stop_all_combine_processes
+from core.orchestrator import (
+    ALL_APP_BINARIES,
+    remove_combine_autostart,
+    stop_all_combine_processes,
+    stop_app_processes,
+)
 from core.security_check import remove_defender_exclusion
 from core.shortcut import remove_shortcuts
-from core.updater import BundlePaths
 
 logger = logging.getLogger(__name__)
 
@@ -72,60 +73,6 @@ def stop_and_delete_service() -> tuple[bool, str]:
     return True, f"Служба '{SERVICE_NAME}' остановлена и удалена."
 
 
-def install_or_update_service(
-        bundle: BundlePaths,
-        domains_file: Path,
-        tcp_args: list[str] | None = None,
-        udp_args: list[str] | None = None,
-        raw_args: list[str] | None = None,
-) -> tuple[bool, str]:
-    installed, _, _ = get_service_status()
-    if installed:
-        ok, msg = stop_and_delete_service()
-        if not ok:
-            return False, msg
-
-    cli_args = build_winws2_args(
-        bundle=bundle,
-        domains_file=domains_file,
-        tcp_args=tcp_args,
-        udp_args=udp_args,
-        raw_args=raw_args,
-        debug_log=None,
-    )
-    quoted_args = " ".join(f'"{a}"' if " " in a else a for a in cli_args)
-    bin_path = f'"{bundle.winws2_exe}" {quoted_args}'
-
-    create_res = _run_sc([
-        "create",
-        SERVICE_NAME,
-        "binPath=",
-        bin_path,
-        "DisplayName=",
-        SERVICE_DISPLAY_NAME,
-        "start=",
-        "auto",
-    ])
-    if create_res.returncode != 0:
-        err = create_res.stdout.strip() or create_res.stderr.strip()
-        return False, f"Не удалось создать службу Windows: {err}"
-
-    _run_sc(["description", SERVICE_NAME, SERVICE_DESCRIPTION])
-
-    start_res = _run_sc(["start", SERVICE_NAME])
-    if start_res.returncode != 0:
-        err = start_res.stdout.strip() or start_res.stderr.strip()
-        return False, f"Служба создана, но не запустилась: {err}"
-
-    for _ in range(10):
-        _, running, _ = get_service_status()
-        if running:
-            return True, f"Служба '{SERVICE_NAME}' установлена и работает."
-        time.sleep(0.4)
-
-    return False, "Служба создана, но не перешла в состояние RUNNING."
-
-
 def cleanup_windivert_driver() -> list[str]:
     messages: list[str] = []
     for drv in ("WinDivert", "WinDivert14"):
@@ -150,11 +97,8 @@ def complete_uninstall() -> tuple[bool, list[str]]:
     ok, msg = stop_and_delete_service()
     report.append(msg)
 
-    for exe_name in ("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe", "deno.exe"):
-        try:
-            subprocess.run(["taskkill", "/F", "/IM", exe_name], capture_output=True, timeout=5)
-        except Exception:
-            pass
+    # Second safe pass scoped strictly to APP_DIR (never touches unrelated sing-box/deno/etc.)
+    report.extend(stop_app_processes(ALL_APP_BINARIES, retries=2))
 
     time.sleep(0.5)
     report.extend(cleanup_windivert_driver())

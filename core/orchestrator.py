@@ -4,6 +4,7 @@ import logging
 import socket
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
@@ -13,6 +14,7 @@ from config.settings import (
     AUTOSTART_TASK_NAME,
     BG_RUNNER_PS1,
     LAUNCH_VBS,
+    LOGS_DIR,
     RUNTIME_DOMAINS_DISCORD,
     RUNTIME_DOMAINS_YOUTUBE,
     SINGBOX_CONFIG_FILE,
@@ -34,6 +36,16 @@ from modules.youtube import build_youtube_raw_args
 logger = logging.getLogger(__name__)
 
 OUR_BINARIES = ("winws2.exe", "tg-ws-proxy.exe", "usque.exe", "sing-box.exe")
+ALL_APP_BINARIES = (*OUR_BINARIES, "deno.exe")
+
+
+@dataclass
+class ServicesSnapshot:
+    combine_status: dict[str, list[int]]
+    service_states: dict[str, bool]
+    stopped: list[str]
+    autostart_installed: bool
+    tun_up: bool
 
 
 def _is_our_proc(proc: psutil.Process) -> bool:
@@ -120,18 +132,50 @@ def _wait_adapter_up(adapter_name: str = "kalitka-tun", timeout_sec: float = 25.
 
 def _stop_targets(targets: tuple[str, ...]) -> list[str]:
     stopped: list[str] = []
-    for target in targets:
-        for proc in psutil.process_iter(["pid", "name"]):
+    targets_low = {t.lower() for t in targets}
+    if not targets_low:
+        return stopped
+
+    matched: list[tuple[psutil.Process, str, int]] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in targets_low and _is_our_proc(proc):
+                matched.append((proc, name, proc.info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    # Respect requested order when terminating (e.g. sing-box before usque)
+    order = {t.lower(): idx for idx, t in enumerate(targets)}
+    matched.sort(key=lambda item: order.get(item[1], len(order)))
+
+    for proc, name, pid in matched:
+        try:
+            proc.terminate()
             try:
-                if (proc.info.get("name") or "").lower() == target and _is_our_proc(proc):
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3.0)
-                    except psutil.TimeoutExpired:
-                        proc.kill()
-                    stopped.append(f"Остановлен {target} (PID {proc.info['pid']})")
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+                proc.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except psutil.TimeoutExpired:
+                    pass
+            stopped.append(f"Остановлен {name} (PID {pid})")
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return stopped
+
+
+def stop_app_processes(targets: tuple[str, ...] = ALL_APP_BINARIES, retries: int = 2) -> list[str]:
+    """Safely terminate/kill only processes whose executable resides inside APP_DIR."""
+    stopped: list[str] = []
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        batch = _stop_targets(targets)
+        stopped.extend(batch)
+        if not batch or attempt == attempts - 1:
+            break
+        time.sleep(0.35)
     return stopped
 
 
@@ -147,6 +191,41 @@ def _flush_dns_cache() -> None:
         subprocess.run(["ipconfig.exe", "/flushdns"], capture_output=True, timeout=6)
     except Exception:
         pass
+
+
+def get_services_snapshot(modules: list[str] | None = None, state: dict | None = None) -> ServicesSnapshot:
+    """Collect process, service, TUN, and autostart statuses in a single batched pass."""
+    st = state if state is not None else load_state()
+    combine_status = get_combine_status()
+    active_modules = list(modules or [])
+    service_states: dict[str, bool] = {}
+
+    if "youtube" in active_modules:
+        service_states["youtube"] = bool(combine_status.get("winws2.exe"))
+
+    if "telegram" in active_modules:
+        tg_alive = bool(combine_status.get("tg-ws-proxy.exe"))
+        if tg_alive:
+            port = int(st.get("tg_port") or 1443)
+            tg_alive = check_tg_proxy_alive(port)
+        service_states["telegram"] = tg_alive
+
+    tun_up = False
+    if "warp" in active_modules:
+        u_alive = bool(combine_status.get("usque.exe"))
+        sb_alive = bool(combine_status.get("sing-box.exe"))
+        if u_alive and sb_alive:
+            tun_up = is_adapter_up("kalitka-tun")
+        service_states["warp"] = u_alive and sb_alive and tun_up
+
+    stopped = [m for m, alive in service_states.items() if not alive]
+    return ServicesSnapshot(
+        combine_status=combine_status,
+        service_states=service_states,
+        stopped=stopped,
+        autostart_installed=is_autostart_installed(),
+        tun_up=tun_up,
+    )
 
 
 def is_youtube_running() -> bool:
@@ -356,43 +435,45 @@ def _ps_quote(val: str) -> str:
 
 
 def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
-    """Generate pure-ASCII bg-runner.ps1 and launch-hidden.vbs with exact ordered startup."""
+    """Generate UTF-8 BOM bg-runner.ps1 and ASCII launch-hidden.vbs with exact ordered startup."""
     active = [m for m in enabled_modules if m != "discord"]
     lines: list[str] = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$AppDir = {_ps_quote(str(APP_DIR))}',
+        f'$LogsDir = {_ps_quote(str(LOGS_DIR))}',
+        'if (-not (Test-Path $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null }',
     ]
 
     if "youtube" in active and bundle is not None:
         raw_args = build_combined_winws2_raw_args(state, active)
         if raw_args:
             winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
-            ps_args = ", ".join(_ps_quote(a) for a in winws_args)
+            winws_arg_str = subprocess.list2cmdline(winws_args)
             lines.extend([
                 f'$winwsExe = {_ps_quote(str(bundle.winws2_exe))}',
                 f'$winwsDir = {_ps_quote(str(bundle.winws2_exe.parent))}',
-                f'$winwsArgs = @({ps_args})',
-                'Start-Process -FilePath $winwsExe -WorkingDirectory $winwsDir -ArgumentList ($winwsArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
+                f'$winwsArgStr = {_ps_quote(winws_arg_str)}',
+                'Start-Process -FilePath $winwsExe -WorkingDirectory $winwsDir -ArgumentList $winwsArgStr -WindowStyle Hidden',
                 'Start-Sleep -Milliseconds 900',
             ])
 
     if "telegram" in active and TG_PROXY_EXE.exists():
         tg_args = build_tg_proxy_args(state, with_log_file=True)
-        ps_tg = ", ".join(_ps_quote(a) for a in tg_args)
+        tg_arg_str = subprocess.list2cmdline(tg_args)
         lines.extend([
             f'$tgExe = {_ps_quote(str(TG_PROXY_EXE))}',
-            f'$tgArgs = @({ps_tg})',
-            'Start-Process -FilePath $tgExe -ArgumentList ($tgArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
+            f'$tgArgStr = {_ps_quote(tg_arg_str)}',
+            'Start-Process -FilePath $tgExe -ArgumentList $tgArgStr -WindowStyle Hidden',
         ])
 
     if "warp" in active and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_args = build_usque_args(state)
-        ps_usque = ", ".join(_ps_quote(a) for a in usque_args)
+        usque_arg_str = subprocess.list2cmdline(usque_args)
+        usque_cmd_line = f'/s /c ""{USQUE_EXE}" {usque_arg_str} > "{USQUE_LOG_FILE}" 2>&1"'
         warp_port = int(state.get("warp_socks_port") or 1080)
         lines.extend([
-            f'$usqueExe = {_ps_quote(str(USQUE_EXE))}',
-            f'$usqueArgs = @({ps_usque})',
-            'Start-Process -FilePath $usqueExe -ArgumentList ($usqueArgs | ForEach-Object { if ($_ -match " ") { "`"$_`"" } else { $_ } }) -WindowStyle Hidden',
+            f'$usqueCmdLine = {_ps_quote(usque_cmd_line)}',
+            'Start-Process -FilePath "cmd.exe" -ArgumentList $usqueCmdLine -WindowStyle Hidden',
             'for ($i = 0; $i -lt 20; $i++) {',
             f'  try {{ $c = New-Object Net.Sockets.TcpClient("127.0.0.1", {warp_port}); $c.Close(); break }} catch {{ Start-Sleep -Milliseconds 250 }}',
             '}',
@@ -400,13 +481,15 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
         ])
         if SINGBOX_EXE.exists():
             write_singbox_config(state, active)
+            sb_arg_str = subprocess.list2cmdline(["run", "-c", str(SINGBOX_CONFIG_FILE)])
             lines.extend([
                 f'$sbExe = {_ps_quote(str(SINGBOX_EXE))}',
-                f'$sbCfg = {_ps_quote(str(SINGBOX_CONFIG_FILE))}',
-                'Start-Process -FilePath $sbExe -ArgumentList @("run", "-c", "`"$sbCfg`"") -WindowStyle Hidden',
+                f'$sbArgStr = {_ps_quote(sb_arg_str)}',
+                'Start-Process -FilePath $sbExe -ArgumentList $sbArgStr -WindowStyle Hidden',
             ])
 
-    BG_RUNNER_PS1.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+    # UTF-8 with BOM is required so Windows PowerShell 5.1 (-File) parses Cyrillic paths cleanly
+    BG_RUNNER_PS1.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8-sig")
 
     vbs_code = (
         'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
@@ -414,6 +497,18 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
         'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1 & """", 0, False\r\n'
     )
     LAUNCH_VBS.write_text(vbs_code, encoding="ascii")
+
+
+def update_autostart_scripts_if_installed(bundle: BundlePaths | None, enabled_modules: list[str]) -> bool:
+    """Regenerate autostart scripts in place when Task Scheduler entry is already installed."""
+    if not is_autostart_installed():
+        return False
+    active = [m for m in enabled_modules if m != "discord"]
+    state = load_state()
+    if "warp" in active:
+        write_singbox_config(state, active)
+    _write_autostart_scripts(bundle, state, active)
+    return True
 
 
 def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:

@@ -36,6 +36,37 @@ logger = logging.getLogger(__name__)
 MAX_TOTAL_RAW_BYTES = 20 * 1024 * 1024  # 20 MB uncompressed cap
 TG_CLIENT_PROCESS_NAMES = {"telegram.exe", "ayugram.exe", "unigram.exe"}
 
+_GENERIC_USER_WORDS = {
+    "user",
+    "admin",
+    "administrator",
+    "guest",
+    "home",
+    "main",
+    "test",
+    "name",
+    "root",
+    "info",
+    "warn",
+    "error",
+    "debug",
+    "host",
+    "port",
+    "time",
+    "data",
+    "true",
+    "false",
+    "none",
+    "null",
+    "windows",
+    "system",
+    "local",
+    "default",
+    "desktop",
+    "laptop",
+    "owner",
+}
+
 LOG_FILES: list[tuple[str, Path]] = [
     ("logs/kalitka.log", MAIN_LOG_FILE),
     ("logs/singbox.log", SINGBOX_LOG_FILE),
@@ -57,8 +88,21 @@ def is_telegram_running() -> bool:
     return False
 
 
+def _redact_172_private(match: re.Match[str]) -> str:
+    ip = match.group(0)
+    # Preserve sing-box TUN diagnostic subnet (172.19.0.0/30)
+    if ip.startswith("172.19.0."):
+        try:
+            last = int(ip.rsplit(".", 1)[1])
+            if 0 <= last <= 3:
+                return ip
+        except ValueError:
+            pass
+    return "<LAN_IP>"
+
+
 def sanitize_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Redact Windows username, external IP in signed URLs, LAN IPs, and proxy secrets."""
+    """Redact Windows username, computer name, external IP in signed URLs, LAN IPs, and proxy secrets."""
     out = text
 
     for secret in extra_secrets:
@@ -70,20 +114,30 @@ def sanitize_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     out = re.sub(r"(?i)(/cygdrive/[a-z]/Users/)([^/\r\n\"'<>|]+)", r"\1<USER>", out)
 
     # Redact explicit env username if present inside path/user fields
-    env_user = os.environ.get("USERNAME") or ""
+    env_user = (os.environ.get("USERNAME") or "").strip()
     if len(env_user) >= 3:
         out = re.sub(rf"(?i)(Users[\\/]+){re.escape(env_user)}", r"\1<USER>", out)
+        if len(env_user) >= 4 and env_user.lower() not in _GENERIC_USER_WORDS:
+            out = re.sub(rf"(?i)(?<!\w){re.escape(env_user)}(?!\w)", "<USER>", out)
+
+    # Redact computer name if distinctive enough
+    env_pc = (os.environ.get("COMPUTERNAME") or "").strip()
+    if len(env_pc) >= 4 and env_pc.lower() not in _GENERIC_USER_WORDS:
+        out = re.sub(rf"(?i)(?<!\w){re.escape(env_pc)}(?!\w)", "<HOST>", out)
 
     # Redact public IP inside googlevideo / signed query parameters
     out = re.sub(r"([?&]ip=)(?:\d{1,3}\.){3}\d{1,3}", r"\1<PUBLIC_IP>", out)
     out = re.sub(r"([?&]ip=)[0-9a-fA-F:]{4,}", r"\1<PUBLIC_IP>", out)
 
-    # Redact Telegram MTProto secrets in URLs and logs
+    # Redact Telegram MTProto secrets in URLs, CLI flags, and logs
     out = re.sub(r"(secret=)[0-9a-fA-F]{16,}", r"\1<REDACTED>", out)
+    out = re.sub(r"(?i)(--secret(?:=|\s+))[0-9a-fA-F]{16,}", r"\1<REDACTED>", out)
     out = re.sub(r"(?i)(Secret:\s*)[0-9a-fA-F]{16,}", r"\1<REDACTED>", out)
 
-    # Redact home LAN IPv4 addresses while preserving diagnostic IPs (127.0.0.1, 172.19.x, 198.18.x, etc.)
+    # Redact home/corporate LAN IPv4 addresses while preserving diagnostic IPs (127.0.0.1, 172.19.0.x, 198.18.x, etc.)
     out = re.sub(r"\b192\.168\.\d{1,3}\.\d{1,3}\b", "<LAN_IP>", out)
+    out = re.sub(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "<LAN_IP>", out)
+    out = re.sub(r"\b172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}\b", _redact_172_private, out)
     return out
 
 
@@ -241,7 +295,8 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
         logger.info("Created sanitized diagnostic report: %s (raw=%.2f MB, zip=%.2f MB)", zip_path, raw_mb, zip_size_mb)
 
         try:
-            subprocess.Popen(["explorer.exe", f'/select,"{zip_path}"'])
+            # Pass raw command string so list2cmdline does not escape quotes around paths with spaces
+            subprocess.Popen(f'explorer.exe /select,"{zip_path}"')
         except Exception:
             pass
 
