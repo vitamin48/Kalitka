@@ -306,3 +306,10 @@ if ($reqHash -ne $savedHash) {
 Clear-Host
 Set-Location $CodeDir
 & $PyExe (Join-Path $CodeDir "main.py")
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ""
+    Write-Host "[X] Kalitka завершилась с кодом $LASTEXITCODE." -ForegroundColor Red
+    if ($PSCommandPath) {
+        $null = Read-Host "Нажмите Enter для закрытия окна"
+    }
+}
