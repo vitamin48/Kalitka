@@ -1,16 +1,30 @@
 # Белый список доменов для 5-го модуля (Геоблок / Своя подписка)
-# Google AI Studio & Gemini (+ RPC и авторизация, чтобы Google не видел RU IP ≠ Proxy IP)
+# Google AI Studio & Gemini (+ RPC, статика и авторизация, чтобы Google не видел RU IP ≠ Proxy IP)
 aistudio.google.com
 generativelanguage.googleapis.com
 proactivebackend-pa.googleapis.com
 robinfrontend-pa.googleapis.com
 geller-pa.googleapis.com
 aisandbox-pa.googleapis.com
+people-pa.googleapis.com
+jnn-pa.googleapis.com
+content-autofill.googleapis.com
+www.googleapis.com
+fonts.googleapis.com
 gemini.google.com
 gemini.google
 gemini.gstatic.com
+www.gstatic.com
+ssl.gstatic.com
+fonts.gstatic.com
+lh3.googleusercontent.com
 bard.google.com
 makersuite.google.com
+apis.google.com
+ogs.google.com
+play.google.com
+myaccount.google.com
+csp.withgoogle.com
 clients6.google.com
 alkalicore-pa.clients6.google.com
 alkalimakersuite-pa.clients6.google.com

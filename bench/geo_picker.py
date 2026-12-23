@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import httpx
 from rich.table import Table
@@ -42,8 +42,8 @@ MAX_WORKERS = 16
 @dataclass
 class GeoNodeResult:
     node: ParsedNode
-    temp_tag: str
-    port: int
+    temp_tag: str = ""
+    port: int = 0
     ping_ok: bool = False
     ping_ms: float = 0.0
     country: str = ""
@@ -80,20 +80,20 @@ def _wait_port(port: int, timeout_sec: float = 5.0) -> bool:
 
 
 def _write_temp_config(
-        nodes: list[ParsedNode],
+        items: list[GeoNodeResult],
         ports: list[int],
         bind_interface: str | None,
         cfg_path: Path,
-) -> list[tuple[ParsedNode, str, int]]:
+) -> list[GeoNodeResult]:
     inbounds: list[dict[str, Any]] = []
     outbounds: list[dict[str, Any]] = [{"type": "direct", "tag": "direct"}]
     rules: list[dict[str, Any]] = []
-    mapped: list[tuple[ParsedNode, str, int]] = []
+    mapped: list[GeoNodeResult] = []
 
-    for idx, (node, port) in enumerate(zip(nodes, ports), start=1):
+    for idx, (item, port) in enumerate(zip(items, ports), start=1):
         in_tag = f"in-{idx:03d}"
         out_tag = f"probe-{idx:03d}"
-        ob = dict(node.outbound)
+        ob = dict(item.node.outbound)
         ob["tag"] = out_tag
         if bind_interface:
             ob["bind_interface"] = bind_interface
@@ -105,7 +105,9 @@ def _write_temp_config(
         })
         outbounds.append(ob)
         rules.append({"inbound": [in_tag], "outbound": out_tag})
-        mapped.append((node, out_tag, port))
+        item.temp_tag = out_tag
+        item.port = port
+        mapped.append(item)
 
     cfg = {
         "log": {"level": "error"},
@@ -129,22 +131,22 @@ def _write_temp_config(
 
 
 def _check_and_prune_temp_nodes(
-        nodes: list[ParsedNode],
+        items: list[GeoNodeResult],
         ports: list[int],
         bind_interface: str | None,
         cfg_path: Path,
-) -> tuple[list[tuple[ParsedNode, str, int]], int]:
+) -> tuple[list[GeoNodeResult], int]:
     """Validate temp sing-box config and drop individual broken outbounds if any."""
-    active_nodes = list(nodes)
+    active_items = list(items)
     active_ports = list(ports)
     dropped = 0
-    max_attempts = min(20, len(active_nodes))
+    max_attempts = min(20, len(active_items))
     use_bind = bind_interface
 
     for _ in range(max_attempts + 1):
-        if not active_nodes:
+        if not active_items:
             return [], dropped
-        mapped = _write_temp_config(active_nodes, active_ports, use_bind, cfg_path)
+        mapped = _write_temp_config(active_items, active_ports, use_bind, cfg_path)
         res = subprocess.run(
             [str(SINGBOX_EXE), "check", "-c", str(cfg_path)],
             capture_output=True,
@@ -162,16 +164,16 @@ def _check_and_prune_temp_nodes(
             use_bind = None
             continue
 
-        # Try to extract failing outbound index (outbounds[0] is direct, outbounds[1..] map to active_nodes)
+        # Try to extract failing outbound index (outbounds[0] is direct, outbounds[1..] map to active_items)
         m = re.search(r"outbounds\[(\d+)\]", err)
         if m:
             ob_idx = int(m.group(1))
             node_idx = ob_idx - 1
-            if 0 <= node_idx < len(active_nodes):
-                bad = active_nodes.pop(node_idx)
+            if 0 <= node_idx < len(active_items):
+                bad = active_items.pop(node_idx)
                 active_ports.pop(node_idx)
                 dropped += 1
-                logger.debug("Pruned invalid node '%s' (%s): %s", bad.name, bad.protocol, err[:200])
+                logger.debug("Pruned invalid node '%s' (%s): %s", bad.node.name, bad.node.protocol, err[:200])
                 continue
 
         logger.warning("Temp sing-box check failed unexpectedly: %s", err[:300])
@@ -199,13 +201,25 @@ def _probe_ping(item: GeoNodeResult) -> GeoNodeResult:
     return item
 
 
-def _has_google_captcha_or_block(url_low: str, body_low: str) -> str:
-    if "/sorry/" in url_low or "captcha-form" in body_low or "g-recaptcha" in body_low:
+def _check_response_google_block(resp: httpx.Response) -> str:
+    urls = [str(r.url).lower() for r in (resp.history or [])] + [str(resp.url).lower()]
+    url_low = " ".join(urls)
+    body_low = (resp.text or "")[:20000].lower()
+
+    if "/sorry/" in url_low or "captcha-form" in body_low:
         return "капча /sorry/"
     if "unusual traffic" in body_low or "подозрительный трафик" in body_low:
         return "капча (подозрительный трафик)"
-    if "available_regions" in url_low or "unsupported" in url_low or "not available in your country" in body_low:
-        return "регион не поддерживается"
+    if (
+            "available-regions" in url_low
+            or "available_regions" in url_low
+            or "unsupported" in url_low
+            or "available regions for google ai studio" in body_low
+            or "your region may not be supported" in body_low
+            or "not available in your country" in body_low
+            or "region is not supported" in body_low
+    ):
+        return "регион не поддерживается (available-regions)"
     return ""
 
 
@@ -245,16 +259,16 @@ def _probe_geoblock(item: GeoNodeResult, blacklist: set[str]) -> GeoNodeResult:
                 item.geo_reason = f"AI API HTTP {api_resp.status_code} ({loc})"
                 return item
 
-            # 3) Reachability + region check on aistudio.google.com
+            # 3) Reachability + available-regions check on aistudio.google.com
             st_resp = client.get("https://aistudio.google.com/")
-            st_reason = _has_google_captcha_or_block(str(st_resp.url).lower(), (st_resp.text or "")[:16384].lower())
+            st_reason = _check_response_google_block(st_resp)
             if st_reason:
                 item.geo_reason = f"AI Studio {st_reason} ({loc})"
                 return item
 
             # 4) Strict /sorry/ captcha & geoblock check on gemini.google.com (filters dirty shared IPs)
             gm_resp = client.get("https://gemini.google.com/")
-            gm_reason = _has_google_captcha_or_block(str(gm_resp.url).lower(), (gm_resp.text or "")[:16384].lower())
+            gm_reason = _check_response_google_block(gm_resp)
             if gm_reason:
                 item.geo_reason = f"Gemini {gm_reason} ({loc})"
                 return item
@@ -320,6 +334,75 @@ def _stop_temp_proc(proc: subprocess.Popen | None) -> None:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
+
+
+def _run_stage_over_chunks(
+        stage_tag: str,
+        items: list[GeoNodeResult],
+        bind_if: str | None,
+        tmp_dir: Path,
+        max_workers: int,
+        worker_fn: Callable[[GeoNodeResult], GeoNodeResult],
+        on_result: Callable[[int, int, GeoNodeResult], None],
+        console: Console | None,
+) -> tuple[list[GeoNodeResult], int]:
+    """Run a single filter stage across ALL items in CHUNK_SIZE batches with unified global progress."""
+    total = len(items)
+    done_cnt = 0
+    total_pruned = 0
+    processed: list[GeoNodeResult] = []
+    lock = threading.Lock()
+    chunks = [items[i:i + CHUNK_SIZE] for i in range(0, total, CHUNK_SIZE)]
+
+    for c_idx, chunk in enumerate(chunks, start=1):
+        if console and len(chunks) > 1:
+            console.print(f"  [dim]• Группа {c_idx}/{len(chunks)} ({len(chunk)} из {total} узлов)...[/dim]")
+
+        ports = _find_free_ports(len(chunk), start_port=20100)
+        if len(ports) < len(chunk):
+            logger.warning("Could only allocate %d free local ports for chunk of %d", len(ports), len(chunk))
+            chunk = chunk[:len(ports)]
+
+        cfg_path = tmp_dir / f"{stage_tag}_{c_idx}.json"
+        mapped, pruned = _check_and_prune_temp_nodes(chunk, ports, bind_if, cfg_path)
+        total_pruned += pruned
+        if pruned and console:
+            console.print(f"    [dim]Отброшено несовместимых с sing-box узлов: {pruned}[/dim]")
+        if not mapped:
+            with lock:
+                done_cnt += len(chunk)
+            continue
+
+        proc = subprocess.Popen(
+            [str(SINGBOX_EXE), "run", "-c", str(cfg_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            if not _wait_port(mapped[0].port, timeout_sec=5.0):
+                if proc.poll() is not None:
+                    logger.warning("Temp sing-box (%s) exited immediately (rc=%s)", stage_tag, proc.returncode)
+                    if console:
+                        console.print(f"    [red][!] Временный sing-box завершился с кодом {proc.returncode}[/red]")
+                    with lock:
+                        done_cnt += len(mapped)
+                    continue
+            time.sleep(0.3)
+
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(mapped))) as pool:
+                futures = [pool.submit(worker_fn, it) for it in mapped]
+                for fut in as_completed(futures):
+                    res = fut.result()
+                    with lock:
+                        done_cnt += 1
+                        cur_idx = done_cnt
+                        processed.append(res)
+                    on_result(cur_idx, total, res)
+        finally:
+            _stop_temp_proc(proc)
+
+    return processed, total_pruned
 
 
 def _save_geo_outbounds_atomic(winners: list[GeoNodeResult]) -> None:
@@ -388,10 +471,10 @@ def run_geo_picker(
         save_on_success: bool = True,
 ) -> tuple[bool, list[GeoNodeResult], str]:
     """
-    Download & parse subscription/keys, then run 3-stage parallel filtering inside temporary sing-box instances:
-      1) Ping (generate_204, timeout 5s)
-      2) Geoblock (country not in blacklist + Google AI Studio / Gemini /sorry/ captcha check)
-      3) Download speed (~1 MB)
+    Download & parse subscription/keys, then run 3 GLOBAL parallel stages across all nodes:
+      1) Ping ALL nodes (generate_204, timeout 5s)
+      2) Geoblock ALL ping survivors (country + AI Studio available-regions + Gemini /sorry/ captcha)
+      3) Download speed ALL geo survivors (~1 MB)
     Saves top-15 winners atomically to geo_outbounds.json.
     """
     if not SINGBOX_EXE.exists():
@@ -422,148 +505,115 @@ def run_geo_picker(
     base_tmp.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="geo_probe_", dir=str(base_tmp)))
 
-    all_winners: list[GeoNodeResult] = []
-    total_ping_ok = 0
-    total_geo_ok = 0
+    all_items = [GeoNodeResult(node=n) for n in parsed.nodes]
     total_pruned = 0
+    ping_survivors: list[GeoNodeResult] = []
+    geo_survivors: list[GeoNodeResult] = []
+    speed_winners: list[GeoNodeResult] = []
 
     try:
-        chunks = [parsed.nodes[i:i + CHUNK_SIZE] for i in range(0, len(parsed.nodes), CHUNK_SIZE)]
-        if console and len(chunks) > 1:
+        # Global Stage 1: Ping ALL nodes
+        if console:
             console.print(
-                f"[dim]Для стабильности проверки {len(parsed.nodes)} узлов разбиты на {len(chunks)} групп(ы) по {CHUNK_SIZE} шт.[/dim]"
+                f"\n[cyan]Этап 1/3: Пинг всех {len(all_items)} узлов "
+                f"(таймаут {int(PING_TIMEOUT_SEC)} с, до {MAX_WORKERS} потоков)...[/cyan]"
             )
 
-        for c_idx, chunk in enumerate(chunks, start=1):
-            if console and len(chunks) > 1:
+        def _on_ping(idx: int, total: int, res: GeoNodeResult) -> None:
+            if console and (idx == total or idx % 5 == 0 or res.ping_ok):
                 console.print(
-                    f"\n[bold white]--- Группа проверки {c_idx}/{len(chunks)} ({len(chunk)} из {len(parsed.nodes)} узлов) ---[/bold white]"
+                    f"  [dim][{idx}/{total}][/dim] "
+                    + (
+                        f"[green]OK[/green] {res.ping_ms:.0f} мс — {res.node.protocol} | {res.node.name}"
+                        if res.ping_ok
+                        else f"[dim]нет ответа[/dim] — {res.node.name}"
+                    )
                 )
 
-            ports = _find_free_ports(len(chunk), start_port=20100)
-            if len(ports) < len(chunk):
-                logger.warning("Could only allocate %d free local ports for chunk of %d", len(ports), len(chunk))
-                chunk = chunk[:len(ports)]
-
-            cfg_path = tmp_dir / f"probe_{c_idx}.json"
-            mapped, pruned = _check_and_prune_temp_nodes(chunk, ports, bind_if, cfg_path)
-            total_pruned += pruned
-            if pruned and console:
-                console.print(f"  [dim]Отброшено несовместимых с sing-box узлов: {pruned}[/dim]")
-            if not mapped:
-                continue
-
-            proc = subprocess.Popen(
-                [str(SINGBOX_EXE), "run", "-c", str(cfg_path)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ping_results, pruned1 = _run_stage_over_chunks(
+            stage_tag="ping",
+            items=all_items,
+            bind_if=bind_if,
+            tmp_dir=tmp_dir,
+            max_workers=MAX_WORKERS,
+            worker_fn=_probe_ping,
+            on_result=_on_ping,
+            console=console,
+        )
+        total_pruned += pruned1
+        ping_survivors = [r for r in ping_results if r.ping_ok]
+        if console:
+            console.print(
+                f"[bold]Итого Этап 1 (Пинг):[/bold] живых [green]{len(ping_survivors)}[/green] из {len(all_items)}."
             )
-            try:
-                if not _wait_port(mapped[0][2], timeout_sec=5.0):
-                    if proc.poll() is not None:
-                        logger.warning("Temp sing-box exited immediately (rc=%s)", proc.returncode)
-                        if console:
-                            console.print(f"  [red][!] Временный sing-box завершился с кодом {proc.returncode}[/red]")
-                        continue
-                time.sleep(0.3)
 
-                items = [GeoNodeResult(node=n, temp_tag=t, port=p) for n, t, p in mapped]
+        # Global Stage 2: Geoblock + AI Studio available-regions + Gemini /sorry/ captcha
+        if ping_survivors:
+            if console:
+                console.print(
+                    f"\n[cyan]Этап 2/3: Проверка геоблока, AI Studio и капчи Gemini ({len(ping_survivors)} узлов, "
+                    f"исключаем {', '.join(sorted(blacklist))})...[/cyan]"
+                )
 
-                # Stage 1: Ping (alive check, 5s timeout)
-                ping_ok_items: list[GeoNodeResult] = []
-                done_cnt = 0
-                lock = threading.Lock()
+            def _on_geo(idx: int, total: int, res: GeoNodeResult) -> None:
                 if console:
+                    c_label = res.country or "??"
                     console.print(
-                        f"\n[cyan]Этап 1/3: Пинг {len(items)} узлов (таймаут {int(PING_TIMEOUT_SEC)} с, {min(MAX_WORKERS, len(items))} потоков)...[/cyan]"
+                        f"  [dim][{idx}/{total}][/dim] "
+                        + (
+                            f"[green]OK[/green] [{c_label}] {res.ping_ms:.0f} мс — {res.node.name}"
+                            if res.geo_ok
+                            else f"[yellow]отсев[/yellow] [{c_label}] {res.geo_reason} — {res.node.name}"
+                        )
                     )
-                with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(items))) as pool:
-                    futures = [pool.submit(_probe_ping, it) for it in items]
-                    for fut in as_completed(futures):
-                        res = fut.result()
-                        with lock:
-                            done_cnt += 1
-                            if res.ping_ok:
-                                ping_ok_items.append(res)
-                            if console and (done_cnt == len(items) or done_cnt % 5 == 0 or res.ping_ok):
-                                console.print(
-                                    f"  [dim][{done_cnt}/{len(items)}][/dim] "
-                                    + (
-                                        f"[green]OK[/green] {res.ping_ms:.0f} мс — {res.node.protocol} | {res.node.name}"
-                                        if res.ping_ok
-                                        else f"[dim]нет ответа[/dim] — {res.node.name}"
-                                    )
-                                )
-                total_ping_ok += len(ping_ok_items)
-                if console:
-                    console.print(
-                        f"[bold]Итого Этап 1:[/bold] живых [green]{len(ping_ok_items)}[/green] из {len(items)}."
-                    )
-                if not ping_ok_items:
-                    continue
 
-                # Stage 2: Geoblock (country + Google AI Studio + Gemini /sorry/ captcha)
-                geo_ok_items: list[GeoNodeResult] = []
-                done_cnt = 0
-                if console:
-                    console.print(
-                        f"\n[cyan]Этап 2/3: Проверка геоблока, AI Studio и капчи Gemini ({len(ping_ok_items)} узлов, "
-                        f"исключаем {', '.join(sorted(blacklist))})...[/cyan]"
-                    )
-                with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(ping_ok_items))) as pool:
-                    futures = [pool.submit(_probe_geoblock, it, blacklist) for it in ping_ok_items]
-                    for fut in as_completed(futures):
-                        res = fut.result()
-                        with lock:
-                            done_cnt += 1
-                            if res.geo_ok:
-                                geo_ok_items.append(res)
-                            if console:
-                                c_label = res.country or "??"
-                                console.print(
-                                    f"  [dim][{done_cnt}/{len(ping_ok_items)}][/dim] "
-                                    + (
-                                        f"[green]OK[/green] [{c_label}] {res.ping_ms:.0f} мс — {res.node.name}"
-                                        if res.geo_ok
-                                        else f"[yellow]отсев[/yellow] [{c_label}] {res.geo_reason} — {res.node.name}"
-                                    )
-                                )
-                total_geo_ok += len(geo_ok_items)
-                if console:
-                    console.print(
-                        f"[bold]Итого Этап 2:[/bold] прошли геоблок и капчу [green]{len(geo_ok_items)}[/green] из {len(ping_ok_items)}."
-                    )
-                if not geo_ok_items:
-                    continue
+            geo_results, pruned2 = _run_stage_over_chunks(
+                stage_tag="geo",
+                items=ping_survivors,
+                bind_if=bind_if,
+                tmp_dir=tmp_dir,
+                max_workers=MAX_WORKERS,
+                worker_fn=lambda it: _probe_geoblock(it, blacklist),
+                on_result=_on_geo,
+                console=console,
+            )
+            total_pruned += pruned2
+            geo_survivors = [r for r in geo_results if r.geo_ok]
+            if console:
+                console.print(
+                    f"[bold]Итого Этап 2 (Геоблок/капча):[/bold] прошли [green]{len(geo_survivors)}[/green] из {len(ping_survivors)}."
+                )
 
-                # Stage 3: Download speed (~1 MB)
-                speed_ok_items: list[GeoNodeResult] = []
-                done_cnt = 0
+        # Global Stage 3: Speed test (~1 MB) on ALL geo survivors
+        if geo_survivors:
+            if console:
+                console.print(
+                    f"\n[cyan]Этап 3/3: Замер скорости загрузки (~1 МБ, {len(geo_survivors)} узлов)...[/cyan]"
+                )
+
+            def _on_speed(idx: int, total: int, res: GeoNodeResult) -> None:
                 if console:
                     console.print(
-                        f"\n[cyan]Этап 3/3: Замер скорости загрузки (~1 МБ, {len(geo_ok_items)} узлов)...[/cyan]"
+                        f"  [dim][{idx}/{total}][/dim] "
+                        + (
+                            f"[green]OK[/green] [{res.country}] [bold green]{res.speed_mbps:.2f} Мбит/с[/bold green] ({res.ping_ms:.0f} мс) — {res.node.name}"
+                            if res.speed_ok
+                            else f"[dim]медленно/обрыв[/dim] [{res.country}] {res.speed_mbps:.2f} Мбит/с — {res.node.name}"
+                        )
                     )
-                with ThreadPoolExecutor(max_workers=min(8, len(geo_ok_items))) as pool:
-                    futures = [pool.submit(_probe_speed, it) for it in geo_ok_items]
-                    for fut in as_completed(futures):
-                        res = fut.result()
-                        with lock:
-                            done_cnt += 1
-                            if res.speed_ok:
-                                speed_ok_items.append(res)
-                            if console:
-                                console.print(
-                                    f"  [dim][{done_cnt}/{len(geo_ok_items)}][/dim] "
-                                    + (
-                                        f"[green]OK[/green] [{res.country}] [bold green]{res.speed_mbps:.2f} Мбит/с[/bold green] ({res.ping_ms:.0f} мс) — {res.node.name}"
-                                        if res.speed_ok
-                                        else f"[dim]медленно/обрыв[/dim] [{res.country}] {res.speed_mbps:.2f} Мбит/с — {res.node.name}"
-                                    )
-                                )
-                all_winners.extend(speed_ok_items)
-            finally:
-                _stop_temp_proc(proc)
+
+            speed_results, pruned3 = _run_stage_over_chunks(
+                stage_tag="speed",
+                items=geo_survivors,
+                bind_if=bind_if,
+                tmp_dir=tmp_dir,
+                max_workers=8,
+                worker_fn=_probe_speed,
+                on_result=_on_speed,
+                console=console,
+            )
+            total_pruned += pruned3
+            speed_winners = [r for r in speed_results if r.speed_ok]
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         try:
@@ -572,12 +622,12 @@ def run_geo_picker(
         except Exception:
             pass
 
-    all_winners.sort(key=lambda r: (r.speed_mbps, -r.ping_ms), reverse=True)
-    top = all_winners[:TOP_GEO_NODES]
+    speed_winners.sort(key=lambda r: (r.speed_mbps, -r.ping_ms), reverse=True)
+    top = speed_winners[:TOP_GEO_NODES]
 
     logger.info(
         "Geo filter done: parsed=%d pruned=%d ping_ok=%d geo_ok=%d speed_ok=%d saved_top=%d",
-        len(parsed.nodes), total_pruned, total_ping_ok, total_geo_ok, len(all_winners), len(top),
+        len(parsed.nodes), total_pruned, len(ping_survivors), len(geo_survivors), len(speed_winners), len(top),
     )
 
     if console:
@@ -605,7 +655,7 @@ def run_geo_picker(
             console.print("[yellow][!] Ни один сервер не прошёл все 3 этапа проверки.[/yellow]")
 
     if not top:
-        return False, [], f"Ни один сервер не прошёл отбор (живых: {total_ping_ok}, геоблок/капча OK: {total_geo_ok})."
+        return False, [], f"Ни один сервер не прошёл отбор (живых: {len(ping_survivors)}, геоблок/капча OK: {len(geo_survivors)})."
 
     if save_on_success:
         _save_geo_outbounds_atomic(top)
@@ -615,4 +665,4 @@ def run_geo_picker(
         st["geo_last_total_count"] = len(parsed.nodes)
         save_state(st)
 
-    return True, top, f"Отобрано топ-{len(top)} быстрых серверов (живых: {total_ping_ok}, геоблок/капча OK: {total_geo_ok})."
+    return True, top, f"Отобрано топ-{len(top)} быстрых серверов (живых: {len(ping_survivors)}, геоблок/капча OK: {len(geo_survivors)})."

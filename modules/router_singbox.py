@@ -131,7 +131,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
     - Own bypass executables -> direct (placed ABOVE hijack-dns to avoid DNS interception)
     - RU domains, private IPs -> direct (and RU TLDs pinned to dns-direct before FakeIP)
     - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
-    - Geo whitelist (domains_geo.txt) -> geo-out (urltest over top-15 subscription nodes), ABOVE WARP/russia_inside
+    - Geo whitelist (domains_geo.txt) -> reject UDP/443 (QUIC fallback to TCP HTTP/2) + geo-out ABOVE WARP
     - Telegram web domains -> ALWAYS via warp-out when WARP is enabled
     - Telegram + WARP -> UDP calls from Telegram go to warp-out (TCP stays on tg-ws-proxy)
     - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
@@ -217,6 +217,13 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
 
     # Geoblock whitelist goes ABOVE WARP/russia_inside so AI Studio/OpenAI/Claude never hit loc=RU WARP
     if geo_active:
+        # Force browsers to drop QUIC (UDP 443) and fall back immediately to reliable TCP HTTP/2 over proxy
+        route_rules.append({
+            "domain_suffix": geo_domains,
+            "network": "udp",
+            "port": 443,
+            "action": "reject",
+        })
         route_rules.append({"domain_suffix": geo_domains, "outbound": "geo-out"})
         dns_rules.append({"domain_suffix": geo_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
