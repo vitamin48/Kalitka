@@ -8,6 +8,7 @@ from rich.panel import Panel
 from bench.auto_picker import pick_best_strategy
 from bench.circular import test_circular_strategy
 from config.settings import (
+    RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
     RUNTIME_STRATEGIES_FILE,
@@ -28,6 +29,7 @@ from core.updater import BundlePaths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import configure_telegram_module, get_tg_proxy_link
 from modules.warp import ensure_warp_registered, pick_best_warp_profile
+from ui.geo_ui import run_geo_setup_flow
 from ui.preflight import (
     ensure_dns_ready,
     ensure_no_active_foreign_tun,
@@ -86,12 +88,19 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
             if "warp" in modules
             else ""
         )
+        geo_tip = (
+            "\n[cyan]Автообновление подписки Геоблока:[/cyan] задача KalitkaGeoUpdater проверяет узлы каждые 5 мин "
+            "и обновляет топ-15 раз в час."
+            if "geo" in modules
+            else ""
+        )
         console.print(Panel(
             f"[bold green]ВСЁ УСПЕШНО НАСТРОЕНО И ЗАПУЩЕНО В ФОНЕ![/bold green]\n"
             f"Активные модули: [cyan]{', '.join(modules)}[/cyan]\n"
             "Программу можно смело закрывать — модули работают прямо сейчас\n"
             "и будут запускаться автоматически после каждой перезагрузки ПК."
             + warp_tip
+            + geo_tip
             + f"\n\n[cyan]Если Kalitka помогла[/cyan] — подпишитесь на канал новостей и обновлений,\n"
               f"это лучшая благодарность: [bold yellow]{CHANNEL_URL}[/bold yellow] ({CHANNEL_HANDLE})",
             border_style="green",
@@ -129,6 +138,8 @@ def run_automatic_wizard() -> str:
 
     state = load_state()
     modules = select_modules_menu(get_active_modules(state))
+    if "geo" in modules and "warp" not in modules:
+        modules.append("warp")
     state["enabled_modules"] = modules
     save_state(state)
 
@@ -143,7 +154,7 @@ def run_automatic_wizard() -> str:
     if is_any_combine_running():
         stop_all_combine_processes()
 
-    if needs_winws2(modules) or "warp" in modules:
+    if needs_winws2(modules) or "warp" in modules or "geo" in modules:
         if not ensure_no_vpn_conflicts():
             return "home"
         if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
@@ -287,6 +298,16 @@ def run_automatic_wizard() -> str:
                 console.print("[green][OK] Конфигурация sing-box TUN проверена успешно![/green]")
             else:
                 console.print(f"[red]Ошибка конфигурации sing-box: {sb_msg}[/red]")
+
+    # 5. Geoblock / Own Subscription (VLESS etc. paired with WARP)
+    if "geo" in modules:
+        console.print("\n[bold cyan]=== Настройка модуля: Геоблок / Своя подписка ===[/bold cyan]")
+        console.print(f"[dim]Белый список доменов: {RUNTIME_DOMAINS_GEO}[/dim]")
+        geo_ok = run_geo_setup_flow(modules, ask_sources=True)
+        if not geo_ok:
+            console.print(
+                "[yellow][!] Модуль Геоблок пока не настроен (можно задать подписку позже в «Настройки → Геоблок»).[/yellow]"
+            )
 
     # Автоматическое создание ярлыков без вопроса, ТОЛЬКО если хотя бы одного ещё нет
     console.print("\n" + "=" * 68)

@@ -16,6 +16,7 @@ import psutil
 
 from config.settings import (
     BLOCKCHECK_LOG_FILE,
+    GEO_LOG_FILE,
     MAIN_LOG_FILE,
     SINGBOX_CONFIG_FILE,
     SINGBOX_LOG_FILE,
@@ -26,7 +27,7 @@ from config.settings import (
     load_state,
 )
 from core.dns_helper import diagnose_youtube_dns
-from core.orchestrator import get_combine_status, is_adapter_up, is_autostart_installed
+from core.orchestrator import get_combine_status, is_adapter_up, is_autostart_installed, is_geo_updater_installed
 from core.process_guard import check_competitors, get_active_foreign_tun_adapters
 from core.security_check import get_security_status
 from core.shortcut import get_desktop_dir, has_all_shortcuts
@@ -72,6 +73,7 @@ LOG_FILES: list[tuple[str, Path]] = [
     ("logs/singbox.log", SINGBOX_LOG_FILE),
     ("logs/usque.log", USQUE_LOG_FILE),
     ("logs/tg_proxy.log", TG_PROXY_LOG_FILE),
+    ("logs/geo_updater.log", GEO_LOG_FILE),
     ("logs/winws2_debug.log", WINWS2_DEBUG_LOG),
     ("logs/blockcheck2.log", BLOCKCHECK_LOG_FILE),
 ]
@@ -102,12 +104,19 @@ def _redact_172_private(match: re.Match[str]) -> str:
 
 
 def sanitize_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Redact Windows username, computer name, external IP in signed URLs, LAN IPs, and proxy secrets."""
+    """Redact Windows username, computer name, external/LAN IPs, proxy URIs, and secrets."""
     out = text
 
     for secret in extra_secrets:
         if secret and len(secret) >= 8:
             out = out.replace(secret, "<REDACTED>")
+
+    # Redact any raw proxy URIs that could contain personal credentials
+    out = re.sub(
+        r"(?i)\b(?:vless|trojan|ss|vmess|hysteria2|hy2|tuic)://[^\s\"'<>]+",
+        "<REDACTED_PROXY_URI>",
+        out,
+    )
 
     # Redact Windows user directory name in standard and Cygwin paths
     out = re.sub(r"(?i)([a-z]:[\\/]+Users[\\/]+)([^\\/:\r\n\"'<>|]+)", r"\1<USER>", out)
@@ -139,6 +148,57 @@ def sanitize_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     out = re.sub(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "<LAN_IP>", out)
     out = re.sub(r"\b172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}\b", _redact_172_private, out)
     return out
+
+
+def _sanitize_singbox_config_json(raw_text: str) -> str:
+    """Redact personal proxy credentials, server hosts, and Clash API secret from singbox_config.json."""
+    try:
+        data = json.loads(raw_text)
+    except Exception:
+        return "<unparseable singbox_config.json omitted for safety>"
+
+    if not isinstance(data, dict):
+        return "<omitted>"
+
+    exp = data.get("experimental")
+    if isinstance(exp, dict):
+        clash = exp.get("clash_api")
+        if isinstance(clash, dict) and clash.get("secret"):
+            clash["secret"] = "<REDACTED>"
+
+    outbounds = data.get("outbounds")
+    if isinstance(outbounds, list):
+        for ob in outbounds:
+            if not isinstance(ob, dict):
+                continue
+            tag = str(ob.get("tag") or "")
+            if tag in ("direct", "warp-out", "geo-out"):
+                continue
+            for key in ("server", "uuid", "password"):
+                if ob.get(key):
+                    ob[key] = "<REDACTED>"
+            tls = ob.get("tls")
+            if isinstance(tls, dict):
+                reality = tls.get("reality")
+                if isinstance(reality, dict):
+                    for key in ("public_key", "short_id"):
+                        if reality.get(key):
+                            reality[key] = "<REDACTED>"
+                if tls.get("server_name"):
+                    tls["server_name"] = "<REDACTED>"
+            obfs = ob.get("obfs")
+            if isinstance(obfs, dict) and obfs.get("password"):
+                obfs["password"] = "<REDACTED>"
+            tr = ob.get("transport")
+            if isinstance(tr, dict):
+                if tr.get("host"):
+                    tr["host"] = "<REDACTED>"
+                if tr.get("path"):
+                    tr["path"] = "<REDACTED>"
+                if isinstance(tr.get("headers"), dict) and tr["headers"].get("Host"):
+                    tr["headers"]["Host"] = "<REDACTED>"
+
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def _read_tail_bytes(path: Path, max_bytes: int) -> bytes:
@@ -212,6 +272,8 @@ def _build_summary_text(state: dict) -> str:
         f"Python            : {sys.version.split()[0]}",
         f"Enabled modules   : {state.get('enabled_modules')}",
         f"Autostart task    : {is_autostart_installed()}",
+        f"Geo updater task  : {is_geo_updater_installed()}",
+        f"Geo nodes (ok/tot): {state.get('geo_last_ok_count')} / {state.get('geo_last_total_count')}",
         f"Shortcuts (all)   : {has_all_shortcuts()}",
         f"WARP config exists: {WARP_CONFIG_FILE.exists()} (NOT included in zip)",
         f"Smart App Control : {sec.sac_label}",
@@ -236,18 +298,26 @@ def _build_summary_text(state: dict) -> str:
 def build_diagnostic_report() -> tuple[bool, Path | None, str]:
     """
     Create a sanitized ZIP diagnostic report on Desktop (<= 20 MB uncompressed before zipping).
-    Never includes warp_config.json private key. Opens Explorer selecting the resulting archive.
+    Never includes warp_config.json private key, geo subscription URL, or proxy node credentials.
     """
     state = load_state()
     extra_secrets: list[str] = []
-    tg_sec = str(state.get("tg_secret") or "").strip()
-    if tg_sec:
-        extra_secrets.append(tg_sec)
+    for key in ("tg_secret", "geo_clash_api_secret", "geo_sub_url"):
+        val = str(state.get(key) or "").strip()
+        if val:
+            extra_secrets.append(val)
+    for lnk in (state.get("geo_manual_links") or []):
+        s = str(lnk).strip()
+        if s:
+            extra_secrets.append(s)
 
     # Prepare sanitized small metadata files first
     sanitized_state = dict(state)
-    if sanitized_state.get("tg_secret"):
-        sanitized_state["tg_secret"] = "<REDACTED>"
+    for key in ("tg_secret", "geo_clash_api_secret", "geo_sub_url"):
+        if sanitized_state.get(key):
+            sanitized_state[key] = "<REDACTED>"
+    if sanitized_state.get("geo_manual_links"):
+        sanitized_state["geo_manual_links"] = [f"<REDACTED:{len(sanitized_state['geo_manual_links'])}>"]
 
     static_entries: list[tuple[str, bytes]] = [
         ("summary.txt", sanitize_text(_build_summary_text(state), extra_secrets).encode("utf-8")),
@@ -258,7 +328,8 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
     if SINGBOX_CONFIG_FILE.exists():
         try:
             sb_raw = SINGBOX_CONFIG_FILE.read_text(encoding="utf-8", errors="replace")
-            static_entries.append(("singbox_config.json", sanitize_text(sb_raw, extra_secrets).encode("utf-8")))
+            sb_clean = _sanitize_singbox_config_json(sb_raw)
+            static_entries.append(("singbox_config.json", sanitize_text(sb_clean, extra_secrets).encode("utf-8")))
         except Exception as exc:
             logger.debug("Failed to read singbox_config.json for report: %s", exc)
 

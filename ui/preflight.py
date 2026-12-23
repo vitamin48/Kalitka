@@ -211,8 +211,10 @@ def prepare_module_binaries(enabled_modules: list[str], force: bool = False) -> 
 
     if "warp" in enabled_modules:
         u_ok, u_msg, _ = check_and_update_usque(force=force, console=console)
-        s_ok, s_msg, _ = check_and_update_singbox(force=force, console=console)
         console.print(f"  [{'green' if u_ok else 'red'}]{u_msg}[/{'green' if u_ok else 'red'}]")
+
+    if "warp" in enabled_modules or "geo" in enabled_modules:
+        s_ok, s_msg, _ = check_and_update_singbox(force=force, console=console)
         console.print(f"  [{'green' if s_ok else 'red'}]{s_msg}[/{'green' if s_ok else 'red'}]")
 
     return bundle

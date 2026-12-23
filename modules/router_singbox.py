@@ -2,18 +2,25 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 from config.settings import (
+    GEO_OUTBOUNDS_FILE,
     RULESETS_DIR,
     RUNTIME_DOMAINS_DISCORD,
+    RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
+    SINGBOX_CACHE_DB,
     SINGBOX_CONFIG_FILE,
     SINGBOX_EXE,
     SINGBOX_LOG_FILE,
+    load_state,
+    save_state,
 )
 from core.dns_helper import DOH_PROVIDERS, probe_working_doh_provider
 from core.updater import load_geosite_catalog
@@ -52,6 +59,32 @@ RUSSIAN_TLDS = [".ru", ".su", ".xn--p1ai"]
 
 _DNS_PROVIDER_CACHE_TTL_SEC = 600.0
 _cached_dns_provider: tuple[float, str] | None = None
+
+
+def get_or_create_clash_api_secret(state: dict | None = None) -> str:
+    st = state if state is not None else load_state()
+    existing = str(st.get("geo_clash_api_secret") or "").strip()
+    if len(existing) >= 16:
+        return existing
+    new_secret = secrets.token_hex(16)
+    st["geo_clash_api_secret"] = new_secret
+    save_state(st)
+    return new_secret
+
+
+def load_geo_outbounds_data() -> dict[str, Any]:
+    if not GEO_OUTBOUNDS_FILE.exists():
+        return {"outbounds": [], "meta": []}
+    try:
+        raw = json.loads(GEO_OUTBOUNDS_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                "outbounds": list(raw.get("outbounds") or []),
+                "meta": list(raw.get("meta") or []),
+            }
+    except Exception as exc:
+        logger.warning("Failed to load geo_outbounds.json: %s", exc)
+    return {"outbounds": [], "meta": []}
 
 
 def _resolve_direct_doh_server(preferred_provider: str | None = None) -> dict:
@@ -98,7 +131,8 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
     - Own bypass executables -> direct (placed ABOVE hijack-dns to avoid DNS interception)
     - RU domains, private IPs -> direct (and RU TLDs pinned to dns-direct before FakeIP)
     - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
-    - Telegram web domains (telegram.org, t.me, tdesktop.com, etc.) -> ALWAYS via warp-out when WARP is enabled
+    - Geo whitelist (domains_geo.txt) -> geo-out (urltest over top-15 subscription nodes), ABOVE WARP/russia_inside
+    - Telegram web domains -> ALWAYS via warp-out when WARP is enabled
     - Telegram + WARP -> UDP calls from Telegram go to warp-out (TCP stays on tg-ws-proxy)
     - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
     - Selected local .srs rule_sets -> warp-out (only domain-only rule_sets are added to dns.rules for FakeIP)
@@ -114,8 +148,26 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
 
     catalog_map = {str(item.get("id")): item for item in load_geosite_catalog() if item.get("id")}
     warp_domains = read_domain_list(RUNTIME_DOMAINS_WARP)
+    geo_domains = read_domain_list(RUNTIME_DOMAINS_GEO) if "geo" in enabled_modules else []
     yt_domains = read_domain_list(RUNTIME_DOMAINS_YOUTUBE) if "youtube" in enabled_modules else []
     dc_domains = read_domain_list(RUNTIME_DOMAINS_DISCORD) if "discord" in enabled_modules else []
+
+    geo_data = load_geo_outbounds_data() if "geo" in enabled_modules else {"outbounds": [], "meta": []}
+    geo_outbounds: list[dict[str, Any]] = []
+    geo_tags: list[str] = []
+    reserved_tags = {"direct", "warp-out", "geo-out"}
+    for raw_ob in geo_data.get("outbounds") or []:
+        if not isinstance(raw_ob, dict):
+            continue
+        tag = str(raw_ob.get("tag") or "").strip()
+        if not tag or tag in reserved_tags:
+            continue
+        reserved_tags.add(tag)
+        clean_ob = dict(raw_ob)
+        clean_ob.pop("bind_interface", None)
+        geo_outbounds.append(clean_ob)
+        geo_tags.append(tag)
+    geo_active = bool("geo" in enabled_modules and geo_tags and geo_domains)
 
     rule_sets: list[dict] = []
     active_rule_tags: list[str] = []
@@ -162,6 +214,11 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
     if dc_domains:
         route_rules.append({"domain_suffix": dc_domains, "outbound": "direct"})
         dns_rules.append({"domain_suffix": dc_domains, "server": "dns-direct"})
+
+    # Geoblock whitelist goes ABOVE WARP/russia_inside so AI Studio/OpenAI/Claude never hit loc=RU WARP
+    if geo_active:
+        route_rules.append({"domain_suffix": geo_domains, "outbound": "geo-out"})
+        dns_rules.append({"domain_suffix": geo_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
     # Always route Telegram web domains (e.g. telegram.org installer downloads, t.me) through WARP
     route_rules.append({
@@ -210,12 +267,50 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
         route_rules.append({"domain_suffix": warp_domains, "outbound": "warp-out"})
         dns_rules.append({"domain_suffix": warp_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
+    outbounds: list[dict[str, Any]] = [
+        {"type": "direct", "tag": "direct"},
+        {
+            "type": "socks",
+            "tag": "warp-out",
+            "server": "127.0.0.1",
+            "server_port": warp_socks_port,
+            "version": "5",
+        },
+    ]
+    if geo_active:
+        outbounds.append({
+            "type": "urltest",
+            "tag": "geo-out",
+            "outbounds": geo_tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "10m",
+            "tolerance": 150,
+            "idle_timeout": "30m",
+        })
+        outbounds.extend(geo_outbounds)
+
+    experimental: dict[str, Any] = {
+        "cache_file": {
+            "enabled": True,
+            "path": str(SINGBOX_CACHE_DB),
+            "store_fakeip": True,
+        }
+    }
+    if "geo" in enabled_modules and geo_tags:
+        clash_port = int(state.get("geo_clash_api_port") or 9090)
+        clash_secret = get_or_create_clash_api_secret(state)
+        experimental["clash_api"] = {
+            "external_controller": f"127.0.0.1:{clash_port}",
+            "secret": clash_secret,
+        }
+
     config = {
         "log": {
             "level": "warn",
             "output": str(SINGBOX_LOG_FILE),
             "timestamp": True,
         },
+        "experimental": experimental,
         "dns": {
             "servers": [
                 _resolve_direct_doh_server(preferred_provider=dns_provider),
@@ -240,16 +335,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
                 "stack": "gvisor",
             }
         ],
-        "outbounds": [
-            {"type": "direct", "tag": "direct"},
-            {
-                "type": "socks",
-                "tag": "warp-out",
-                "server": "127.0.0.1",
-                "server_port": warp_socks_port,
-                "version": "5",
-            },
-        ],
+        "outbounds": outbounds,
         "route": {
             "rules": route_rules,
             "rule_set": rule_sets,

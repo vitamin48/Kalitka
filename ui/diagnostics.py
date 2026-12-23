@@ -1,19 +1,21 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from rich.panel import Panel
 
 from bench.tester import YouTubeDeepTester
-from config.settings import WARP_CONFIG_FILE, load_state
+from config.settings import GEO_OUTBOUNDS_FILE, WARP_CONFIG_FILE, load_state
 from core.orchestrator import (
     get_combine_status,
     is_adapter_up,
     is_any_combine_running,
     is_autostart_installed,
+    is_geo_updater_installed,
     is_telegram_proxy_running,
     is_warp_fully_up,
     is_warp_running,
     is_youtube_running,
-    restart_combine_in_background,
     start_telegram_only,
     start_warp_only,
     start_youtube_only,
@@ -24,8 +26,10 @@ from core.report_builder import build_diagnostic_report, is_telegram_running
 from core.security_check import get_security_status
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
 from core.updater import discover_bundle_paths
+from geo_refresh import get_geo_clash_alive_status
 from modules.telegram import get_tg_proxy_link
 from modules.warp import check_warp_via_socks, pick_best_warp_profile, switch_warp_sni_from_top
+from ui.geo_ui import handle_geo_settings_submenu
 from ui.preflight import (
     ensure_dns_ready,
     ensure_no_active_foreign_tun,
@@ -52,7 +56,8 @@ def handle_create_diagnostic_report() -> None:
         return
 
     console.print(Panel(
-        "Из архива автоматически удалены: имя пользователя Windows, внешний IP, домашний IP (192.168.x.x)\n"
+        "Из архива автоматически удалены: имя пользователя Windows, имя ПК, локальные/внешние IP, "
+        "URL подписки и ключи прокси-узлов.\n"
         "Файл [bold]warp_config.json[/bold] (приватный ключ) в архив НЕ включён.\n\n"
         f"Отправьте файл в личку канала: [bold yellow]{CHANNEL_DIRECT_URL}[/bold yellow]\n"
         f"Новости и обновления проекта: [bold cyan]{CHANNEL_URL}[/bold cyan] ({CHANNEL_HANDLE})",
@@ -116,6 +121,9 @@ def run_diagnostics_wizard() -> str:
         console.print(f"  Выбранные сервисы         : [cyan]{', '.join(modules) if modules else 'не выбраны'}[/cyan]")
         console.print(
             f"  Автозапуск (Планировщик)  : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
+        if "geo" in modules:
+            console.print(
+                f"  Автообновление Геоблока   : {'[green]УСТАНОВЛЕНО[/green]' if is_geo_updater_installed() else '[dim]НЕТ[/dim]'}")
         for bname, pids in running.items():
             console.print(f"  Процесс {bname:<16}: " + (
                 f"[green]РАБОТАЕТ (PID {pids})[/green]" if pids else "[dim]остановлен[/dim]"))
@@ -187,11 +195,35 @@ def run_diagnostics_wizard() -> str:
                     console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
                     any_failed = True
 
+        if "geo" in modules:
+            ok_cnt = int(state.get("geo_last_ok_count") or 0)
+            tot_cnt = int(state.get("geo_last_total_count") or 0)
+            last_ts = float(state.get("geo_last_updated") or 0.0)
+            last_str = datetime.fromtimestamp(last_ts).strftime("%d.%m %H:%M") if last_ts > 0 else "никогда"
+            if not GEO_OUTBOUNDS_FILE.exists() or ok_cnt == 0:
+                console.print("  [yellow][!] Геоблок: узлы подписки ещё не отобраны.[/yellow]")
+                any_failed = True
+            else:
+                console.print(
+                    f"  [dim]Геоблок (geo-out): сохранено {ok_cnt} из {tot_cnt} | Обновлено: {last_str}[/dim]")
+                if running.get("sing-box.exe"):
+                    api_ok, alive, tested = get_geo_clash_alive_status(state)
+                    if api_ok and tested > 0:
+                        color = "green" if alive > 0 else "red"
+                        console.print(
+                            f"  [{color}][{'OK' if alive > 0 else 'FAIL'}][/{color}] Clash API geo-out: живых {alive} из {tested}")
+                        if alive == 0:
+                            any_failed = True
+                    elif api_ok:
+                        console.print("  [dim]Clash API geo-out: urltest ещё не завершил первую проверку.[/dim]")
+
         opts: list[tuple[str, str]] = []
         if stopped_services:
             opts.append(("start_stopped", f"Запустить остановленные сервисы ({', '.join(stopped_services)})"))
         opts.append(("report", "Собрать обезличенный отчёт (.zip) для разработчика"))
         opts.append(("services_ctrl", "Управление сервисами (вкл/выкл YouTube, Telegram, WARP)"))
+        if "geo" in modules:
+            opts.append(("geo_ctrl", "Геоблок / Подписка (обновить узлы, топ-15, domains_geo.txt)"))
         if "warp" in modules:
             if state.get("warp_top_snis"):
                 opts.append(("switch_sni", "Быстро переключить SNI WARP из сохранённых (топ-3)"))
@@ -257,6 +289,9 @@ def run_diagnostics_wizard() -> str:
             continue
         if nxt == "services_ctrl":
             handle_services_control_menu()
+            continue
+        if nxt == "geo_ctrl":
+            handle_geo_settings_submenu()
             continue
         if nxt == "switch_sni":
             ok, msg = switch_warp_sni_from_top(console)

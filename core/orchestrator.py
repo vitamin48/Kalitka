@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,10 +14,16 @@ from config.settings import (
     APP_DIR,
     AUTOSTART_TASK_NAME,
     BG_RUNNER_PS1,
+    GEO_BG_RUNNER_PS1,
+    GEO_LAUNCH_VBS,
+    GEO_OUTBOUNDS_FILE,
+    GEO_TASK_NAME,
     LAUNCH_VBS,
     LOGS_DIR,
+    PROJECT_ROOT,
     RUNTIME_DOMAINS_DISCORD,
     RUNTIME_DOMAINS_YOUTUBE,
+    SINGBOX_CACHE_DB,
     SINGBOX_CONFIG_FILE,
     SINGBOX_EXE,
     TG_PROXY_EXE,
@@ -211,12 +218,15 @@ def get_services_snapshot(modules: list[str] | None = None, state: dict | None =
         service_states["telegram"] = tg_alive
 
     tun_up = False
-    if "warp" in active_modules:
+    if "warp" in active_modules or "geo" in active_modules:
         u_alive = bool(combine_status.get("usque.exe"))
         sb_alive = bool(combine_status.get("sing-box.exe"))
         if u_alive and sb_alive:
             tun_up = is_adapter_up("kalitka-tun")
-        service_states["warp"] = u_alive and sb_alive and tun_up
+        if "warp" in active_modules:
+            service_states["warp"] = u_alive and sb_alive and tun_up
+        if "geo" in active_modules:
+            service_states["geo"] = sb_alive and tun_up and GEO_OUTBOUNDS_FILE.exists()
 
     stopped = [m for m, alive in service_states.items() if not alive]
     return ServicesSnapshot(
@@ -298,7 +308,7 @@ def start_telegram_only() -> tuple[bool, str]:
     return ensure_tg_proxy_running(state)
 
 
-def stop_warp_only() -> list[str]:
+def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
     """Stop ONLY sing-box.exe + usque.exe, wait for Wintun removal, and flush FakeIP DNS cache."""
     logger.info("Stopping WARP only (sing-box + usque)...")
     stopped = _stop_targets(("sing-box.exe", "usque.exe"))
@@ -306,6 +316,12 @@ def stop_warp_only() -> list[str]:
         logger.debug("kalitka-tun removed cleanly.")
     else:
         logger.warning("kalitka-tun still present after 8s wait.")
+    if clear_fakeip_db and SINGBOX_CACHE_DB.exists():
+        try:
+            SINGBOX_CACHE_DB.unlink(missing_ok=True)
+            stopped.append("Кэш FakeIP (singbox_cache.db) очищен.")
+        except OSError as exc:
+            logger.debug("Could not delete singbox_cache.db: %s", exc)
     _flush_dns_cache()
     stopped.append("Кэш DNS (включая FakeIP) очищен (ipconfig /flushdns).")
     return stopped
@@ -320,6 +336,35 @@ def _wait_local_port(port: int, timeout_sec: float = 5.0) -> bool:
         except OSError:
             time.sleep(0.2)
     return False
+
+
+def restart_singbox_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Restart ONLY sing-box.exe (keeps usque, winws2, tg-ws-proxy and singbox_cache.db intact)."""
+    if not SINGBOX_EXE.exists():
+        return False, "sing-box.exe не найден."
+
+    state = load_state()
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["warp"]) if m != "discord"]
+    if "warp" not in modules:
+        modules.append("warp")
+
+    cfg_path = write_singbox_config(state, modules)
+    _stop_targets(("sing-box.exe",))
+    if is_adapter_present("kalitka-tun"):
+        _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+    logger.info("Reloading sing-box only: %s", sb_cmd)
+    sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+
+    up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
+    if up:
+        logger.info("sing-box reloaded; kalitka-tun Up in %.2fs", elapsed)
+        return True, f"sing-box перезапущен ({elapsed:.1f} с, FakeIP кэш сохранён)."
+    if sb_proc.poll() is not None:
+        return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте singbox.log."
+    return False, "sing-box запущен, но kalitka-tun не стал Up за 25 сек. Проверьте singbox.log."
 
 
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
@@ -374,14 +419,14 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
 
 
 def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    stop_warp_only()
+    stop_warp_only(clear_fakeip_db=True)
     return start_warp_only(enabled_modules)
 
 
-def is_autostart_installed() -> bool:
+def _is_task_installed(task_name: str) -> bool:
     try:
         res = subprocess.run(
-            ["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK_NAME],
+            ["schtasks.exe", "/Query", "/TN", task_name],
             capture_output=True,
             text=True,
             encoding="cp866",
@@ -391,6 +436,14 @@ def is_autostart_installed() -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+def is_autostart_installed() -> bool:
+    return _is_task_installed(AUTOSTART_TASK_NAME)
+
+
+def is_geo_updater_installed() -> bool:
+    return _is_task_installed(GEO_TASK_NAME)
 
 
 def remove_combine_autostart() -> str:
@@ -407,6 +460,72 @@ def remove_combine_autostart() -> str:
     if res.returncode == 0:
         return f"Задача автозапуска '{AUTOSTART_TASK_NAME}' удалена."
     return f"Не удалось удалить задачу '{AUTOSTART_TASK_NAME}': {res.stdout.strip() or res.stderr.strip()}"
+
+
+def remove_geo_updater_task() -> str:
+    if not is_geo_updater_installed():
+        return "Задача обновления подписки Геоблока не была установлена."
+    res = subprocess.run(
+        ["schtasks.exe", "/Delete", "/TN", GEO_TASK_NAME, "/F"],
+        capture_output=True,
+        text=True,
+        encoding="cp866",
+        errors="replace",
+        timeout=8,
+    )
+    if res.returncode == 0:
+        return f"Задача '{GEO_TASK_NAME}' удалена."
+    return f"Не удалось удалить задачу '{GEO_TASK_NAME}': {res.stdout.strip() or res.stderr.strip()}"
+
+
+def _ps_quote(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def install_geo_updater_task() -> tuple[bool, str]:
+    """Install hidden Task Scheduler entry running every 5 min (hourly refresh + emergency 0-alive reload)."""
+    script_path = PROJECT_ROOT / "geo_refresh.py"
+    py_exe = Path(sys.executable).resolve()
+    geo_arg_str = subprocess.list2cmdline([str(script_path), "--tick"])
+
+    ps_lines = [
+        '$ErrorActionPreference = "SilentlyContinue"',
+        f'$pyExe = {_ps_quote(str(py_exe))}',
+        f'$workDir = {_ps_quote(str(PROJECT_ROOT))}',
+        f'$geoArgStr = {_ps_quote(geo_arg_str)}',
+        'Start-Process -FilePath $pyExe -WorkingDirectory $workDir -ArgumentList $geoArgStr -WindowStyle Hidden',
+    ]
+    GEO_BG_RUNNER_PS1.write_text("\r\n".join(ps_lines) + "\r\n", encoding="utf-8-sig")
+
+    vbs_code = (
+        'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+        'ps1 = fso.GetParentFolderName(WScript.ScriptFullName) & "\\geo-runner.ps1"\r\n'
+        'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1 & """", 0, False\r\n'
+    )
+    GEO_LAUNCH_VBS.write_text(vbs_code, encoding="ascii")
+
+    ps_register = (
+        "$ErrorActionPreference = 'Stop';"
+        "$userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name;"
+        f"$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"{GEO_LAUNCH_VBS}\"';"
+        "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5);"
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 12);"
+        "$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest;"
+        f"Register-ScheduledTask -TaskName '{GEO_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null"
+    )
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", ps_register],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=12,
+    )
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip()
+        logger.error("Failed to register %s: %s", GEO_TASK_NAME, err)
+        return False, f"Ошибка регистрации задачи '{GEO_TASK_NAME}': {err}"
+    return True, f"Задача автообновления подписки '{GEO_TASK_NAME}' установлена (проверка каждые 5 мин, обновление раз в час)."
 
 
 def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> list[str]:
@@ -428,10 +547,6 @@ def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> l
             combined.append("--new")
         combined.extend(blk)
     return combined
-
-
-def _ps_quote(val: str) -> str:
-    return "'" + val.replace("'", "''") + "'"
 
 
 def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
@@ -541,6 +656,11 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
         err = res.stderr.strip() or res.stdout.strip()
         logger.error("Failed to register combine autostart task: %s", err)
         return False, f"Ошибка регистрации задачи автозапуска: {err}"
+
+    if "geo" in active and "warp" in active:
+        install_geo_updater_task()
+    elif is_geo_updater_installed():
+        remove_geo_updater_task()
 
     stop_all_combine_processes()
     subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])

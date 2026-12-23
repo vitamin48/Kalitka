@@ -15,6 +15,7 @@ from config.settings import (
 from core.orchestrator import (
     ALL_APP_BINARIES,
     remove_combine_autostart,
+    remove_geo_updater_task,
     stop_all_combine_processes,
     stop_app_processes,
 )
@@ -92,6 +93,7 @@ def complete_uninstall() -> tuple[bool, list[str]]:
     report: list[str] = []
 
     report.append(remove_combine_autostart())
+    report.append(remove_geo_updater_task())
     report.extend(stop_all_combine_processes())
 
     ok, msg = stop_and_delete_service()

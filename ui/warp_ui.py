@@ -52,7 +52,7 @@ def apply_warp_sni_change_to_running(modules: list[str]) -> None:
 
 
 def handle_services_control_menu() -> None:
-    """Independent 1-click toggle (Start/Stop) for YouTube, Telegram, and WARP + Restart All."""
+    """Independent 1-click toggle (Start/Stop) for YouTube, Telegram, and WARP (+Геоблок) + Restart All."""
     while True:
         state = load_state()
         modules = get_active_modules(state)
@@ -60,6 +60,7 @@ def handle_services_control_menu() -> None:
         yt_on = is_youtube_running()
         tg_on = is_telegram_proxy_running()
         warp_on = is_warp_fully_up()
+        geo_note = " (+Геоблок)" if "geo" in modules else ""
 
         opts: list[tuple[str, str]] = []
         if "youtube" in modules or state.get("selected_strategy_name"):
@@ -75,7 +76,7 @@ def handle_services_control_menu() -> None:
         if "warp" in modules or WARP_CONFIG_FILE.exists():
             opts.append((
                 "toggle_warp",
-                f"WARP     [{'РАБОТАЕТ' if warp_on else 'ОСТАНОВЛЕН'}] — {'Остановить' if warp_on else 'Включить'}",
+                f"WARP{geo_note:<10} [{'РАБОТАЕТ' if warp_on else 'ОСТАНОВЛЕН'}] — {'Остановить' if warp_on else 'Включить'}",
             ))
 
         if modules:
@@ -88,7 +89,7 @@ def handle_services_control_menu() -> None:
         if "telegram" in modules:
             status_parts.append(f"Telegram: {'[green]Работает[/green]' if tg_on else '[red]Остановлен[/red]'}")
         if "warp" in modules:
-            status_parts.append(f"WARP: {'[green]Работает[/green]' if warp_on else '[red]Остановлен[/red]'}")
+            status_parts.append(f"WARP{geo_note}: {'[green]Работает[/green]' if warp_on else '[red]Остановлен[/red]'}")
 
         sub = select_menu(
             title="Управление сервисами (нажмите Enter для включения/остановки):",
@@ -135,7 +136,9 @@ def handle_services_control_menu() -> None:
             if warp_on:
                 for ln in stop_warp_only():
                     console.print(f"  [cyan]• {ln}[/cyan]")
-                console.print("[yellow][OK] WARP остановлен (теперь можно безопасно включать сторонний VPN).[/yellow]")
+                extra = " и Геоблок" if "geo" in modules else ""
+                console.print(
+                    f"[yellow][OK] WARP{extra} остановлен (теперь можно безопасно включать сторонний VPN).[/yellow]")
             else:
                 if not ensure_no_active_foreign_tun():
                     continue
@@ -187,7 +190,7 @@ def handle_warp_control_menu() -> None:
             console=console,
             subtitle=(
                 f"Состояние WARP: {status_line}\n"
-                "Затрагивает только WARP (YouTube и Telegram продолжают работать).\n"
+                "Затрагивает только WARP/sing-box (YouTube и Telegram продолжают работать).\n"
                 "Остановка действует в текущей сессии и не удаляет автозапуск."
             ),
             allow_esc=True,

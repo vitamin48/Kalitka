@@ -26,12 +26,14 @@ MODULE_META = [
     # ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),  # Временно отключён
     ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; с WARP звонки идут через WARP)"),
     ("warp", "Cloudflare WARP (usque MASQUE + единый TUN sing-box, russia_inside + domains_warp.txt)"),
+    ("geo", "Геоблок / Своя подписка (VLESS и др. для AI Studio/OpenAI/Claude; работает в паре с WARP)"),
 ]
 
 SERVICE_DISPLAY_NAMES = {
     "youtube": "YouTube",
     "telegram": "Telegram",
     "warp": "WARP",
+    "geo": "Геоблок",
 }
 
 
@@ -68,7 +70,7 @@ def open_channel(direct: bool = False) -> None:
 def select_modules_menu(current: list[str]) -> list[str]:
     valid_ids = {mid for mid, _ in MODULE_META}
     clean_current = [m for m in current if m in valid_ids]
-    return checkbox_menu(
+    chosen = checkbox_menu(
         title="Выберите нужные модули Kalitka:",
         options=MODULE_META,
         default_selected=clean_current,
@@ -77,6 +79,13 @@ def select_modules_menu(current: list[str]) -> list[str]:
         require_one=True,
         box_title="МЕНЮ",
     )
+    if "geo" in chosen and "warp" not in chosen:
+        chosen.append("warp")
+        console.print(
+            "[cyan][i] Модуль «Геоблок / Своя подписка» пока работает в паре с WARP (единый sing-box TUN) — "
+            "модуль WARP включён автоматически.[/cyan]"
+        )
+    return chosen
 
 
 def select_warp_geosites_menu(current: list[str], enabled_modules: list[str]) -> list[str]:

@@ -16,6 +16,7 @@ SERVICE_NAME = "Kalitka"
 SERVICE_DISPLAY_NAME = "Kalitka DPI Bypass"
 SERVICE_DESCRIPTION = "YouTube & Discord DPI bypass powered by bol-van/zapret2 (winws2)"
 AUTOSTART_TASK_NAME = "KalitkaCombine"
+GEO_TASK_NAME = "KalitkaGeoUpdater"
 
 BUNDLE_REPO = "bol-van/zapret-win-bundle"
 BUNDLE_COMMIT_API = f"https://api.github.com/repos/{BUNDLE_REPO}/commits/master"
@@ -36,6 +37,7 @@ LOCAL_CONFIG_DIR = PROJECT_ROOT / "config"
 LOCAL_DOMAINS_YOUTUBE = LOCAL_CONFIG_DIR / "domains_youtube.txt"
 LOCAL_DOMAINS_DISCORD = LOCAL_CONFIG_DIR / "domains_discord.txt"
 LOCAL_DOMAINS_WARP = LOCAL_CONFIG_DIR / "domains_warp.txt"
+LOCAL_DOMAINS_GEO = LOCAL_CONFIG_DIR / "domains_geo.txt"
 LOCAL_GEOSITE_WARP = LOCAL_CONFIG_DIR / "geosite_warp.json"
 LOCAL_STRATEGIES_FILE = LOCAL_CONFIG_DIR / "strategies.json"
 
@@ -56,17 +58,24 @@ BLOCKCHECK_LOG_FILE = LOGS_DIR / "blockcheck2.log"
 TG_PROXY_LOG_FILE = LOGS_DIR / "tg_proxy.log"
 USQUE_LOG_FILE = LOGS_DIR / "usque.log"
 SINGBOX_LOG_FILE = LOGS_DIR / "singbox.log"
+GEO_LOG_FILE = LOGS_DIR / "geo_updater.log"
 
 STATE_FILE = APP_DIR / "state.json"
 UPDATE_CACHE_FILE = APP_DIR / "update_cache.json"
 WARP_CONFIG_FILE = APP_DIR / "warp_config.json"
 SINGBOX_CONFIG_FILE = APP_DIR / "singbox_config.json"
+SINGBOX_CACHE_DB = APP_DIR / "singbox_cache.db"
+GEO_OUTBOUNDS_FILE = APP_DIR / "geo_outbounds.json"
+GEO_LOCK_FILE = APP_DIR / "geo_refresh.lock"
 BG_RUNNER_PS1 = APP_DIR / "bg-runner.ps1"
 LAUNCH_VBS = APP_DIR / "launch-hidden.vbs"
+GEO_BG_RUNNER_PS1 = APP_DIR / "geo-runner.ps1"
+GEO_LAUNCH_VBS = APP_DIR / "geo-launch-hidden.vbs"
 
 RUNTIME_DOMAINS_YOUTUBE = APP_DIR / "domains_youtube.txt"
 RUNTIME_DOMAINS_DISCORD = APP_DIR / "domains_discord.txt"
 RUNTIME_DOMAINS_WARP = APP_DIR / "domains_warp.txt"
+RUNTIME_DOMAINS_GEO = APP_DIR / "domains_geo.txt"
 RUNTIME_GEOSITE_WARP = APP_DIR / "geosite_warp.json"
 RUNTIME_STRATEGIES_FILE = APP_DIR / "strategies.json"
 
@@ -78,7 +87,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "singbox_version": "",
     "strategies_version": "",
     "remote_config_base_url": "",
-    # Selected combine modules: youtube, discord, telegram, warp (all unchecked by default)
+    # Selected combine modules: youtube, discord, telegram, warp, geo (all unchecked by default)
     "enabled_modules": [],
     # YouTube (Zapret2)
     "selected_strategy_id": "",
@@ -104,6 +113,15 @@ DEFAULT_STATE: dict[str, Any] = {
     "warp_speed_mbps": 0.0,
     "warp_top_snis": [],
     "warp_geosites": ["russia_inside"],
+    # Geoblock / Own Subscription (VLESS etc. inside sing-box, paired with WARP)
+    "geo_sub_url": "",
+    "geo_manual_links": [],
+    "geo_last_updated": 0.0,
+    "geo_last_ok_count": 0,
+    "geo_last_total_count": 0,
+    "geo_blacklist_countries": ["RU", "BY", "CN", "IR", "HK", "UA"],
+    "geo_clash_api_port": 9090,
+    "geo_clash_api_secret": "",
 }
 
 
@@ -208,8 +226,11 @@ def save_state(state: dict[str, Any]) -> None:
         raise
 
     log_copy = dict(merged)
-    if log_copy.get("tg_secret"):
-        log_copy["tg_secret"] = "<REDACTED>"
+    for secret_key in ("tg_secret", "geo_clash_api_secret", "geo_sub_url"):
+        if log_copy.get(secret_key):
+            log_copy[secret_key] = "<REDACTED>"
+    if log_copy.get("geo_manual_links"):
+        log_copy["geo_manual_links"] = f"<REDACTED:{len(log_copy['geo_manual_links'])}>"
     logging.getLogger(__name__).debug("Saved state.json: %s", log_copy)
 
 

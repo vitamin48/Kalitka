@@ -15,7 +15,11 @@ from config.settings import (
 from core.orchestrator import (
     install_combine_autostart,
     is_autostart_installed,
+    is_geo_updater_installed,
+    is_warp_running,
     is_youtube_running,
+    remove_geo_updater_task,
+    restart_singbox_only,
     start_youtube_only,
     stop_all_combine_processes,
     stop_telegram_only,
@@ -30,6 +34,7 @@ from core.ui_widgets import confirm_menu, offer_open_tg_link, pause_enter, selec
 from core.updater import BundlePaths, discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import configure_telegram_module, ensure_tg_proxy_running, get_tg_proxy_link
+from ui.geo_ui import handle_geo_settings_submenu
 from ui.preflight import (
     ensure_dns_ready,
     ensure_no_competitors,
@@ -87,10 +92,11 @@ def run_settings_menu() -> str:
         ch = select_menu(
             title="Дополнительные настройки (для продвинутых):",
             options=[
-                ("modules", "Изменить набор модулей (YouTube / Telegram / WARP)"),
+                ("modules", "Изменить набор модулей (YouTube / Telegram / WARP / Геоблок)"),
                 ("youtube", "Подобрать стратегию YouTube (каталог / blockcheck2 / circular)"),
                 ("telegram", "Настроить Telegram-прокси (tg-ws-proxy-rs)"),
                 ("warp", "Настройки Cloudflare WARP (Топ-3 SNI / geosite / domains_warp.txt)"),
+                ("geo", "Настройки Геоблока / Подписки (URL/ключи, фильтр, domains_geo.txt, автообновление)"),
                 ("autostart", "Установить / обновить автозапуск после перезагрузки"),
                 ("shortcuts", "Ярлыки (Рабочий стол + меню «Пуск»)"),
                 ("security", "Защита Windows и принудительное обновление движков"),
@@ -121,6 +127,8 @@ def run_settings_menu() -> str:
             if "warp" in removed:
                 for ln in stop_warp_only():
                     console.print(f"  [cyan]• {ln}[/cyan]")
+            if "geo" in removed and is_geo_updater_installed():
+                console.print(f"  [yellow]{remove_geo_updater_task()}[/yellow]")
 
             state["enabled_modules"] = modules
             save_state(state)
@@ -130,6 +138,15 @@ def run_settings_menu() -> str:
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(
                     f"[{'green' if ok else 'red'}]Правила sing-box обновлены: {msg}[/{'green' if ok else 'red'}]")
+                if "geo" in removed and ok:
+                    _, sb_alive, _ = is_warp_running()
+                    if sb_alive and confirm_menu(
+                            "Перезапустить sing-box.exe, чтобы отключить маршруты Геоблока?",
+                            default=True,
+                            console=console,
+                    ):
+                        r_ok, r_msg = restart_singbox_only(modules)
+                        console.print(f"[{'green' if r_ok else 'red'}]{r_msg}[/{'green' if r_ok else 'red'}]")
             if update_autostart_scripts_if_installed(bundle, modules):
                 console.print("[cyan]Скрипты автозапуска обновлены под новый набор модулей.[/cyan]")
 
@@ -234,6 +251,9 @@ def run_settings_menu() -> str:
 
         elif ch == "warp":
             handle_warp_settings_submenu()
+
+        elif ch == "geo":
+            handle_geo_settings_submenu()
 
         elif ch == "autostart":
             if not modules:

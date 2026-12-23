@@ -1,0 +1,28 @@
+# Белый список доменов для 5-го модуля (Геоблок / Своя подписка)
+# Google AI Studio & Gemini
+aistudio.google.com
+generativelanguage.googleapis.com
+gemini.google.com
+makersuite.google.com
+alkalimakersuite-pa.clients6.google.com
+
+# OpenAI / ChatGPT
+openai.com
+chatgpt.com
+oaistatic.com
+oaiusercontent.com
+
+# Anthropic / Claude
+anthropic.com
+claude.ai
+
+# Прочие зарубежные сервисы с геоблоком
+notion.so
+notion.site
+spotify.com
+scdn.co
+cursor.com
+midjourney.com
+canva.com
+figma.com
+copilot.microsoft.com

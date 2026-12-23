@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
+from logging.handlers import RotatingFileHandler
+
+import httpx
+import psutil
+
+from bench.geo_picker import run_geo_picker
+from config.settings import (
+    APP_DIR,
+    GEO_LOCK_FILE,
+    GEO_LOG_FILE,
+    GEO_OUTBOUNDS_FILE,
+    ensure_app_dirs,
+    load_state,
+)
+from core.orchestrator import get_combine_status, restart_singbox_only
+from modules.router_singbox import validate_singbox_config, write_singbox_config
+
+HOURLY_REFRESH_SEC = 3600.0
+STALE_LOCK_SEC = 900.0
+MIN_SINGBOX_UPTIME_SEC = 45.0
+
+
+def _setup_geo_logger() -> logging.Logger:
+    ensure_app_dirs()
+    logger = logging.getLogger("kalitka.geo_refresh")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = RotatingFileHandler(GEO_LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+    return logger
+
+
+def _acquire_lock() -> bool:
+    ensure_app_dirs()
+    if GEO_LOCK_FILE.exists():
+        try:
+            age = time.time() - GEO_LOCK_FILE.stat().st_mtime
+            if age < STALE_LOCK_SEC:
+                return False
+        except OSError:
+            pass
+    try:
+        GEO_LOCK_FILE.write_text(str(os.getpid()), encoding="ascii")
+        return True
+    except OSError:
+        return False
+
+
+def _release_lock() -> None:
+    try:
+        GEO_LOCK_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def get_geo_clash_alive_status(state: dict) -> tuple[bool, int, int]:
+    """
+    Query sing-box local Clash API for geo-out health.
+    Returns (api_reachable, alive_count, tested_count).
+    """
+    port = int(state.get("geo_clash_api_port") or 9090)
+    secret = str(state.get("geo_clash_api_secret") or "").strip()
+    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+    try:
+        with httpx.Client(timeout=3.0, trust_env=False) as client:
+            resp = client.get(f"http://127.0.0.1:{port}/proxies", headers=headers)
+            if resp.status_code != 200:
+                return False, 0, 0
+            proxies = (resp.json() or {}).get("proxies") or {}
+            group = proxies.get("geo-out") or {}
+            members = list(group.get("all") or [])
+            alive = 0
+            tested = 0
+            for tag in members:
+                info = proxies.get(tag) or {}
+                hist = info.get("history") or []
+                if hist:
+                    tested += 1
+                    try:
+                        if int(hist[-1].get("delay") or 0) > 0:
+                            alive += 1
+                    except (TypeError, ValueError):
+                        pass
+            return True, alive, tested
+    except Exception:
+        return False, 0, 0
+
+
+def _get_singbox_uptime_sec(pids: list[int]) -> float:
+    if not pids:
+        return 0.0
+    try:
+        proc = psutil.Process(pids[0])
+        return max(0.0, time.time() - proc.create_time())
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return 0.0
+
+
+def main() -> int:
+    force = "--force" in sys.argv[1:]
+    logger = _setup_geo_logger()
+
+    if not _acquire_lock():
+        logger.info("Another geo_refresh instance is already running; exiting.")
+        return 0
+
+    try:
+        state = load_state()
+        modules = [m for m in (state.get("enabled_modules") or []) if m != "discord"]
+        if "geo" not in modules or "warp" not in modules:
+            return 0
+
+        sub_url = str(state.get("geo_sub_url") or "").strip()
+        manual = list(state.get("geo_manual_links") or [])
+        if not sub_url and not manual:
+            logger.info("No geo subscription URL or manual links configured; skipping.")
+            return 0
+
+        status = get_combine_status()
+        sb_pids = status.get("sing-box.exe") or []
+        sb_uptime = _get_singbox_uptime_sec(sb_pids)
+
+        last_updated = float(state.get("geo_last_updated") or 0.0)
+        age_sec = time.time() - last_updated
+
+        reason = ""
+        if force:
+            reason = "manual force"
+        elif sb_pids and sb_uptime >= MIN_SINGBOX_UPTIME_SEC and GEO_OUTBOUNDS_FILE.exists():
+            api_ok, alive, tested = get_geo_clash_alive_status(state)
+            if api_ok and tested > 0 and alive == 0:
+                reason = f"emergency (0 alive out of {tested} tested in geo-out)"
+
+        if not reason and age_sec >= HOURLY_REFRESH_SEC:
+            reason = f"scheduled hourly refresh (age={int(age_sec)}s)"
+
+        if not reason:
+            return 0
+
+        logger.info("Starting geo refresh: %s", reason)
+        ok, top, msg = run_geo_picker(sub_url=sub_url, manual_links=manual, console=None, save_on_success=True)
+        if not ok or not top:
+            logger.warning("Geo refresh failed (%s); keeping previous working config untouched.", msg)
+            return 1
+
+        fresh_state = load_state()
+        cfg_path = write_singbox_config(fresh_state, modules)
+        v_ok, v_msg = validate_singbox_config(cfg_path)
+        if not v_ok:
+            logger.error("Generated sing-box config failed validation: %s", v_msg)
+            return 1
+
+        if sb_pids:
+            r_ok, r_msg = restart_singbox_only(modules)
+            logger.info("sing-box reload result: ok=%s msg=%s", r_ok, r_msg)
+        else:
+            logger.info("sing-box is not currently running; config updated for next start.")
+        return 0
+    except Exception as exc:
+        logger.exception("Unhandled error in geo_refresh: %s", exc)
+        return 1
+    finally:
+        _release_lock()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

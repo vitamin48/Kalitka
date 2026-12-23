@@ -5,6 +5,7 @@ import sys
 from rich.panel import Panel
 
 from config.settings import (
+    GEO_OUTBOUNDS_FILE,
     WARP_CONFIG_FILE,
     is_admin,
     load_state,
@@ -30,7 +31,8 @@ from ui.wizard import run_automatic_wizard
 
 
 def _start_stopped_services(modules: list[str], stopped: list[str]) -> None:
-    if "warp" in stopped and not ensure_no_active_foreign_tun():
+    need_warp_start = "warp" in stopped
+    if need_warp_start and not ensure_no_active_foreign_tun():
         return
     if "youtube" in stopped and not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
         return
@@ -42,9 +44,13 @@ def _start_stopped_services(modules: list[str], stopped: list[str]) -> None:
     if "telegram" in stopped:
         ok, msg = start_telegram_only()
         console.print(f"  [{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
-    if "warp" in stopped:
+    if need_warp_start:
         ok, msg = start_warp_only(modules)
         console.print(f"  [{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+    if "geo" in stopped and not GEO_OUTBOUNDS_FILE.exists():
+        console.print(
+            "  [yellow][!] Узлы Геоблока ещё не отобраны — задайте подписку в «Настройки → Геоблок».[/yellow]"
+        )
 
 
 def main() -> int:
@@ -79,6 +85,9 @@ def main() -> int:
                 bool(st.get("selected_strategy_name"))
                 or bool(st.get("tg_secret"))
                 or WARP_CONFIG_FILE.exists()
+                or GEO_OUTBOUNDS_FILE.exists()
+                or bool(st.get("geo_sub_url"))
+                or bool(st.get("geo_manual_links"))
                 or snap.autostart_installed
         )
 
