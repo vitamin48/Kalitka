@@ -51,6 +51,7 @@ function Download-FileWithProgress {
     $resp = $null
     $inStream = $null
     $outStream = $null
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $resp = $req.GetResponse()
         $totalBytes = [long]$resp.ContentLength
@@ -59,7 +60,7 @@ function Download-FileWithProgress {
 
         $buffer = New-Object byte[] 65536
         [long]$downloaded = 0
-        $lastTick = 0
+        [long]$lastTick = 0
 
         while ($true) {
             $read = $inStream.Read($buffer, 0, $buffer.Length)
@@ -67,7 +68,7 @@ function Download-FileWithProgress {
             $outStream.Write($buffer, 0, $read)
             $downloaded += $read
 
-            $now = [Environment]::TickCount
+            $now = $sw.ElapsedMilliseconds
             if (($now - $lastTick) -ge 120) {
                 $lastTick = $now
                 $dlMb = [math]::Round($downloaded / 1MB, 2)
@@ -91,6 +92,7 @@ function Download-FileWithProgress {
             Write-Host ("`r[OK] {0}: скачано {1} MB.                " -f $Label, $finalMb) -ForegroundColor Green
         }
     } finally {
+        $sw.Stop()
         if ($outStream) { $outStream.Dispose() }
         if ($inStream)  { $inStream.Dispose() }
         if ($resp)      { $resp.Dispose() }
@@ -103,11 +105,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Write-Host "[*] Запрашиваю права администратора (UAC)..." -ForegroundColor Yellow
     if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
         Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+            "-NoProfile",
             "-ExecutionPolicy", "Bypass",
             "-File", "`"$PSCommandPath`""
         )
     } else {
         Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+            "-NoProfile",
             "-NoExit",
             "-ExecutionPolicy", "Bypass",
             "-Command", "irm '$ScriptRawUrl' | iex"
@@ -124,7 +128,8 @@ try {
         Write-Host "=================================================================" -ForegroundColor Red
         Write-Host "  ВНИМАНИЕ: Включён Smart App Control!                          " -ForegroundColor Red
         Write-Host "=================================================================" -ForegroundColor Red
-        Write-Host "  Он заблокирует запуск winws2.exe и deno.exe." -ForegroundColor Yellow
+        Write-Host "  Он заблокирует запуск winws2.exe, deno.exe, sing-box.exe,     " -ForegroundColor Yellow
+        Write-Host "  usque.exe и tg-ws-proxy.exe.                                  " -ForegroundColor Yellow
         Write-Host "  Отключите его: Безопасность Windows -> Управление приложениями" -ForegroundColor White
         Write-Host "  и браузером -> Параметры интеллектуального управления -> Выкл." -ForegroundColor White
         Write-Host "=================================================================" -ForegroundColor Red
@@ -145,26 +150,45 @@ Set-Location $AppDir
 if (-not (Test-Path $PyExe)) {
     New-Item -ItemType Directory -Path $TmpBase -Force | Out-Null
     $pyZip = Join-Path $TmpBase "python-embed.zip"
-    Download-FileWithProgress -Url $PythonEmbedUrl -OutFile $pyZip -Label "Скачиваю портативный Python 3.12.10 (python.org)"
-    Write-Host "[*] Распаковываю портативный Python..." -ForegroundColor Cyan
-    New-Item -ItemType Directory -Path $PyDir -Force | Out-Null
-    Expand-Archive -Path $pyZip -DestinationPath $PyDir -Force
-    Remove-Item $pyZip -Force -ErrorAction SilentlyContinue
+    try {
+        Download-FileWithProgress -Url $PythonEmbedUrl -OutFile $pyZip -Label "Скачиваю портативный Python 3.12.10 (python.org)"
+        Write-Host "[*] Распаковываю портативный Python..." -ForegroundColor Cyan
+        New-Item -ItemType Directory -Path $PyDir -Force | Out-Null
+        Expand-Archive -Path $pyZip -DestinationPath $PyDir -Force
 
-    $pthFile = Get-ChildItem -Path $PyDir -Filter "python*._pth" | Select-Object -First 1
-    if ($pthFile) {
-        $pthLines = Get-Content $pthFile.FullName | ForEach-Object {
-            if ($_ -match '^#\s*import site') { "import site" } else { $_ }
+        $pthFile = Get-ChildItem -Path $PyDir -Filter "python*._pth" | Select-Object -First 1
+        if ($pthFile) {
+            $pthLines = Get-Content $pthFile.FullName | ForEach-Object {
+                if ($_ -match '^#\s*import site') { "import site" } else { $_ }
+            }
+            $pthLines += "..\app"
+            Set-Content -Path $pthFile.FullName -Value $pthLines -Encoding ASCII
         }
-        $pthLines += "..\app"
-        Set-Content -Path $pthFile.FullName -Value $pthLines -Encoding ASCII
+    } finally {
+        Remove-Item $pyZip -Force -ErrorAction SilentlyContinue
+        if ((Test-Path $TmpBase) -and -not (Get-ChildItem -Path $TmpBase -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item $TmpBase -Force -ErrorAction SilentlyContinue
+        }
     }
+}
 
+$pipInitFile = Join-Path $PyDir "Lib\site-packages\pip\__init__.py"
+if (-not (Test-Path $pipInitFile)) {
+    New-Item -ItemType Directory -Path $TmpBase -Force | Out-Null
     $getPip = Join-Path $TmpBase "get-pip.py"
-    Download-FileWithProgress -Url $GetPipUrl -OutFile $getPip -Label "Скачиваю get-pip.py"
-    Write-Host "[*] Устанавливаю pip..." -ForegroundColor Cyan
-    & $PyExe $getPip --no-warn-script-location
-    Remove-Item $getPip -Force -ErrorAction SilentlyContinue
+    try {
+        Download-FileWithProgress -Url $GetPipUrl -OutFile $getPip -Label "Скачиваю get-pip.py"
+        Write-Host "[*] Устанавливаю pip..." -ForegroundColor Cyan
+        & $PyExe $getPip --no-warn-script-location
+        if ($LASTEXITCODE -ne 0) {
+            throw "get-pip.py завершился с кодом $LASTEXITCODE."
+        }
+    } finally {
+        Remove-Item $getPip -Force -ErrorAction SilentlyContinue
+        if ((Test-Path $TmpBase) -and -not (Get-ChildItem -Path $TmpBase -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item $TmpBase -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # 4. Скачивание или безопасное атомарное обновление кода проекта с GitHub (с оффлайн-фолбэком)
@@ -270,6 +294,11 @@ $savedHash = if (Test-Path $ReqHashFile) { (Get-Content $ReqHashFile -Raw).Trim(
 if ($reqHash -ne $savedHash) {
     Write-Host "[*] Устанавливаю Python-библиотеки (requirements.txt)..." -ForegroundColor Cyan
     & $PyExe -m pip install --upgrade --no-warn-script-location -r $reqFile
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[X] Не удалось установить зависимости (pip завершился с кодом $LASTEXITCODE)." -ForegroundColor Red
+        if ($PSCommandPath) { $null = Read-Host "Нажмите Enter для закрытия" }
+        return
+    }
     Set-Content -Path $ReqHashFile -Value $reqHash -NoNewline
 }
 

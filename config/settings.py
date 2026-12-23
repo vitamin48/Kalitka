@@ -6,6 +6,7 @@ import logging
 import os
 import platform
 import sys
+import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_CONFIG_DIR = PROJECT_ROOT / "config"
 
 LOCAL_DOMAINS_YOUTUBE = LOCAL_CONFIG_DIR / "domains_youtube.txt"
-LOCAL_DOMAINS_YOUTUBE_LEGACY = LOCAL_CONFIG_DIR / "domains.txt"
 LOCAL_DOMAINS_DISCORD = LOCAL_CONFIG_DIR / "domains_discord.txt"
 LOCAL_DOMAINS_WARP = LOCAL_CONFIG_DIR / "domains_warp.txt"
 LOCAL_GEOSITE_WARP = LOCAL_CONFIG_DIR / "geosite_warp.json"
@@ -58,12 +58,12 @@ USQUE_LOG_FILE = LOGS_DIR / "usque.log"
 SINGBOX_LOG_FILE = LOGS_DIR / "singbox.log"
 
 STATE_FILE = APP_DIR / "state.json"
+UPDATE_CACHE_FILE = APP_DIR / "update_cache.json"
 WARP_CONFIG_FILE = APP_DIR / "warp_config.json"
 SINGBOX_CONFIG_FILE = APP_DIR / "singbox_config.json"
 BG_RUNNER_PS1 = APP_DIR / "bg-runner.ps1"
 LAUNCH_VBS = APP_DIR / "launch-hidden.vbs"
 
-RUNTIME_DOMAINS_FILE = APP_DIR / "domains.txt"
 RUNTIME_DOMAINS_YOUTUBE = APP_DIR / "domains_youtube.txt"
 RUNTIME_DOMAINS_DISCORD = APP_DIR / "domains_discord.txt"
 RUNTIME_DOMAINS_WARP = APP_DIR / "domains_warp.txt"
@@ -104,8 +104,6 @@ DEFAULT_STATE: dict[str, Any] = {
     "warp_speed_mbps": 0.0,
     "warp_top_snis": [],
     "warp_geosites": ["russia_inside"],
-    "warp_include_youtube_fallback": False,
-    "warp_include_discord_fallback": False,
 }
 
 
@@ -184,8 +182,35 @@ def save_state(state: dict[str, Any]) -> None:
     ensure_app_dirs()
     merged = dict(DEFAULT_STATE)
     merged.update(state)
-    STATE_FILE.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    logging.getLogger(__name__).debug("Saved state.json: %s", merged)
+    payload = json.dumps(merged, ensure_ascii=False, indent=2)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(APP_DIR),
+                prefix="state_",
+                suffix=".tmp",
+                delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(payload)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, STATE_FILE)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    log_copy = dict(merged)
+    if log_copy.get("tg_secret"):
+        log_copy["tg_secret"] = "<REDACTED>"
+    logging.getLogger(__name__).debug("Saved state.json: %s", log_copy)
 
 
 def is_admin() -> bool:
