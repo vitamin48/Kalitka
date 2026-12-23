@@ -162,6 +162,7 @@ def run_automatic_wizard() -> str:
         console.print("\n[bold cyan]=== Настройка модуля: YouTube (Zapret 2) ===[/bold cyan]")
         winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console)
         state = load_state()
+        yt_configured = False
         if winner and winner.result.success:
             save_youtube_strategy_state(
                 state,
@@ -173,29 +174,70 @@ def run_automatic_wizard() -> str:
                 speed_mbps=winner.result.googlevideo_speed_mbps,
                 mode="catalog",
             )
+            yt_configured = True
         else:
             console.print("[yellow]Одиночная стратегия не прошла полный тест — пробую оркестратор circular...[/yellow]")
             raw_args, circ_res = test_circular_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, console)
-            if circ_res.success or (winner and winner.result.youtube_ok):
-                if circ_res.success:
-                    save_youtube_strategy_state(
-                        state,
-                        strategy_id="circular",
-                        strategy_name="Circular Orchestrator (5 стратегий)",
-                        tcp_args=[],
-                        udp_args=[],
-                        raw_args=raw_args,
-                        speed_mbps=circ_res.googlevideo_speed_mbps,
-                    )
-                elif winner:
-                    save_youtube_strategy_state(
-                        state,
-                        strategy_id=winner.strategy.get("id", "catalog"),
-                        strategy_name=winner.strategy.get("name", "catalog"),
-                        tcp_args=winner.strategy.get("tcp_args", []),
-                        udp_args=winner.strategy.get("udp_args", []),
-                        raw_args=[],
-                    )
+            if circ_res.success:
+                save_youtube_strategy_state(
+                    state,
+                    strategy_id="circular",
+                    strategy_name="Circular Orchestrator (5 стратегий)",
+                    tcp_args=[],
+                    udp_args=[],
+                    raw_args=raw_args,
+                    speed_mbps=circ_res.googlevideo_speed_mbps,
+                    mode="circular",
+                )
+                yt_configured = True
+            elif winner and winner.result.youtube_ok:
+                console.print(
+                    "[yellow][!] Полный тест видеопотока не прошёл, сохраняю частично рабочую стратегию "
+                    "(открывает youtube.com).[/yellow]"
+                )
+                save_youtube_strategy_state(
+                    state,
+                    strategy_id=winner.strategy.get("id", "catalog"),
+                    strategy_name=winner.strategy.get("name", "catalog"),
+                    tcp_args=winner.strategy.get("tcp_args", []),
+                    udp_args=winner.strategy.get("udp_args", []),
+                    raw_args=[],
+                    mode="catalog",
+                )
+                yt_configured = True
+
+        if not yt_configured:
+            console.print(Panel(
+                "[bold yellow]Не удалось автоматически подобрать рабочую стратегию для YouTube.[/bold yellow]\n"
+                "Ни одна стратегия из каталога и оркестратор circular не прошли проверку.\n"
+                "Попробуйте глубокий анализ [bold]blockcheck2[/bold] в «Настройках → Подобрать стратегию YouTube».",
+                title="[dim]YOUTUBE[/dim]",
+                border_style="yellow",
+            ))
+            yt_opts: list[tuple[str, str]] = []
+            if len(modules) > 1:
+                yt_opts.append(("skip_yt", "Продолжить без YouTube (настроить остальные выбранные модули)"))
+            yt_opts.extend([
+                ("settings", "Перейти в Настройки (запустить blockcheck2)"),
+                ("home", "Вернуться в стартовое меню"),
+            ])
+            yt_choice = select_menu(
+                title="Как поступить с модулем YouTube?",
+                options=yt_opts,
+                default_index=0,
+                console=console,
+                allow_esc=True,
+                esc_value="home",
+                box_title="МЕНЮ",
+            )
+            if yt_choice == "skip_yt":
+                modules = [m for m in modules if m != "youtube"]
+                state = load_state()
+                state["enabled_modules"] = modules
+                save_state(state)
+                console.print("[yellow]Модуль YouTube пропущен в этой настройке.[/yellow]")
+            else:
+                return yt_choice
 
     # 2. Discord (временно отключён)
     # if "discord" in modules: ...

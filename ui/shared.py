@@ -42,7 +42,8 @@ def get_active_modules(state: dict) -> list[str]:
 
 
 def needs_winws2(modules: list[str]) -> bool:
-    return "youtube" in modules or "warp" in modules
+    # WARP fetches zapret-win-bundle lazily inside modules/warp.py only if direct registration fails
+    return "youtube" in modules
 
 
 def open_url_safe(url: str) -> None:

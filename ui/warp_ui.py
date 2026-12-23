@@ -19,7 +19,7 @@ from core.orchestrator import (
     stop_youtube_only,
 )
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
-from core.updater import discover_bundle_paths, download_selected_rulesets
+from core.updater import download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import get_tg_proxy_link
 from modules.warp import (
@@ -37,14 +37,18 @@ from ui.preflight import (
 from ui.shared import console, get_active_modules, select_warp_geosites_menu
 
 
-def apply_warp_sni_change_to_running(modules: list[str]) -> None:
+def _offer_restart_warp_if_running(modules: list[str], prompt: str) -> None:
     u_alive, sb_alive, _ = is_warp_running()
     if u_alive or sb_alive or is_autostart_installed():
-        if confirm_menu("Перезапустить WARP с новым SNI прямо сейчас?", default=True, console=console):
+        if confirm_menu(prompt, default=True, console=console):
             if not ensure_no_active_foreign_tun():
                 return
             ok, msg = restart_warp_only(modules)
             console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+
+
+def apply_warp_sni_change_to_running(modules: list[str]) -> None:
+    _offer_restart_warp_if_running(modules, "Перезапустить WARP с новым SNI прямо сейчас?")
 
 
 def handle_services_control_menu() -> None:
@@ -216,9 +220,10 @@ def handle_warp_control_menu() -> None:
                         "[yellow][!] Локальный туннель поднят, но тест trace не ответил — при необходимости смените SNI в Настройках.[/yellow]")
 
 
-def handle_warp_settings_submenu(modules: list[str]) -> None:
+def handle_warp_settings_submenu(modules: list[str] | None = None) -> None:
     while True:
         state = load_state()
+        cur_mods = get_active_modules(state)
         top3 = list(state.get("warp_top_snis") or [])
         top_str = ", ".join(f"{x.get('sni')} ({x.get('speed_mbps')} Мбит/с)" for x in top3) if top3 else "не сохранён"
         sub = select_menu(
@@ -249,7 +254,7 @@ def handle_warp_settings_submenu(modules: list[str]) -> None:
             ok, msg = switch_warp_sni_from_top(console)
             console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
             if ok:
-                apply_warp_sni_change_to_running(modules)
+                apply_warp_sni_change_to_running(cur_mods)
         elif sub == "tune":
             stop_warp_only()
             bundle = prepare_module_binaries(["warp"], force=False)
@@ -269,21 +274,28 @@ def handle_warp_settings_submenu(modules: list[str]) -> None:
                 console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
                 apply_warp_sni_change_to_running(cur_mods)
         elif sub == "geosite":
-            geosites = select_warp_geosites_menu(state.get("warp_geosites") or ["russia_inside"], modules)
+            geosites = select_warp_geosites_menu(state.get("warp_geosites") or ["russia_inside"], cur_mods)
             state["warp_geosites"] = geosites
             save_state(state)
             download_selected_rulesets(geosites, console=console)
-            cfg_path = write_singbox_config(state, modules)
+            cfg_path = write_singbox_config(state, cur_mods)
             ok, msg = validate_singbox_config(cfg_path)
             console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
+            if ok:
+                _offer_restart_warp_if_running(cur_mods, "Перезапустить WARP, чтобы применить новые geosite-правила?")
         elif sub == "edit_domains":
             try:
                 subprocess.Popen(["notepad.exe", str(RUNTIME_DOMAINS_WARP)])
                 pause_enter(console,
                             "Отредактируйте файл в Блокноте, сохраните и нажмите Enter для пересборки sing-box...")
-                cfg_path = write_singbox_config(load_state(), modules)
+                fresh_state = load_state()
+                fresh_mods = get_active_modules(fresh_state)
+                cfg_path = write_singbox_config(fresh_state, fresh_mods)
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(
                     f"[{'green' if ok else 'red'}]Конфиг sing-box обновлён: {msg}[/{'green' if ok else 'red'}]")
+                if ok:
+                    _offer_restart_warp_if_running(fresh_mods,
+                                                   "Перезапустить WARP, чтобы применить обновлённый список доменов?")
             except Exception as exc:
                 console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")

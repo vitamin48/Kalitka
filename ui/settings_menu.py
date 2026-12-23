@@ -15,13 +15,19 @@ from config.settings import (
 from core.orchestrator import (
     install_combine_autostart,
     is_autostart_installed,
+    is_youtube_running,
+    start_youtube_only,
     stop_all_combine_processes,
+    stop_telegram_only,
+    stop_warp_only,
+    stop_youtube_only,
+    update_autostart_scripts_if_installed,
 )
 from core.security_check import add_defender_exclusion, get_security_status, open_smart_app_control_settings
 from core.service import complete_uninstall
 from core.shortcut import create_shortcuts, has_shortcuts, remove_shortcuts
 from core.ui_widgets import confirm_menu, offer_open_tg_link, pause_enter, select_menu
-from core.updater import discover_bundle_paths, download_selected_rulesets
+from core.updater import BundlePaths, discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import configure_telegram_module, ensure_tg_proxy_running, get_tg_proxy_link
 from ui.preflight import (
@@ -39,6 +45,27 @@ from ui.shared import (
     select_modules_menu,
 )
 from ui.warp_ui import handle_warp_settings_submenu
+
+
+def _after_youtube_strategy_saved(bundle: BundlePaths | None) -> None:
+    st = load_state()
+    cur_mods = get_active_modules(st)
+    if "youtube" not in cur_mods:
+        cur_mods.append("youtube")
+        st["enabled_modules"] = cur_mods
+        save_state(st)
+        console.print("[cyan]Модуль YouTube добавлен в список активных модулей.[/cyan]")
+
+    if is_autostart_installed():
+        if update_autostart_scripts_if_installed(bundle, cur_mods):
+            console.print("[cyan]Скрипты автозапуска обновлены с новой стратегией YouTube.[/cyan]")
+
+    if is_youtube_running() or is_autostart_installed():
+        if confirm_menu("Перезапустить YouTube (winws2.exe) с новой стратегией прямо сейчас?", default=True,
+                        console=console):
+            stop_youtube_only()
+            ok, msg = start_youtube_only(bundle)
+            console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
 
 
 def run_settings_menu() -> str:
@@ -81,15 +108,30 @@ def run_settings_menu() -> str:
         )
 
         if ch == "modules":
-            modules = select_modules_menu(modules)
+            prev_modules = list(modules)
+            modules = select_modules_menu(prev_modules)
+            removed = [m for m in prev_modules if m not in modules]
+
+            if "youtube" in removed:
+                for ln in stop_youtube_only():
+                    console.print(f"  [cyan]• {ln}[/cyan]")
+            if "telegram" in removed:
+                for ln in stop_telegram_only():
+                    console.print(f"  [cyan]• {ln}[/cyan]")
+            if "warp" in removed:
+                for ln in stop_warp_only():
+                    console.print(f"  [cyan]• {ln}[/cyan]")
+
             state["enabled_modules"] = modules
             save_state(state)
-            prepare_module_binaries(modules, force=False)
+            bundle = prepare_module_binaries(modules, force=False)
             if "warp" in modules and WARP_CONFIG_FILE.exists():
                 cfg_path = write_singbox_config(load_state(), modules)
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(
                     f"[{'green' if ok else 'red'}]Правила sing-box обновлены: {msg}[/{'green' if ok else 'red'}]")
+            if update_autostart_scripts_if_installed(bundle, modules):
+                console.print("[cyan]Скрипты автозапуска обновлены под новый набор модулей.[/cyan]")
 
         elif ch == "youtube":
             bundle = prepare_module_binaries(["youtube"], force=False)
@@ -114,19 +156,21 @@ def run_settings_menu() -> str:
                 winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console)
                 if winner:
                     save_youtube_strategy_state(
-                        state,
+                        load_state(),
                         strategy_id=winner.strategy.get("id", "catalog"),
                         strategy_name=winner.strategy.get("name", "catalog"),
                         tcp_args=winner.strategy.get("tcp_args", []),
                         udp_args=winner.strategy.get("udp_args", []),
                         raw_args=[],
                         speed_mbps=winner.result.googlevideo_speed_mbps,
+                        mode="catalog",
                     )
+                    _after_youtube_strategy_saved(bundle)
             elif sub == "blockcheck":
                 tcp_args, res = run_blockcheck2_for_youtube(bundle, RUNTIME_DOMAINS_YOUTUBE, console)
                 if tcp_args:
                     save_youtube_strategy_state(
-                        state,
+                        load_state(),
                         strategy_id="blockcheck2",
                         strategy_name=f"blockcheck2: {' '.join(tcp_args)}",
                         tcp_args=tcp_args,
@@ -134,18 +178,32 @@ def run_settings_menu() -> str:
                                   "--lua-desync=fake:blob=fake_default_quic:repeats=6"],
                         raw_args=[],
                         speed_mbps=res.googlevideo_speed_mbps if res else 0.0,
+                        mode="blockcheck2",
                     )
+                    _after_youtube_strategy_saved(bundle)
             elif sub == "circular":
                 raw_args, res = test_circular_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, console)
-                save_youtube_strategy_state(
-                    state,
-                    strategy_id="circular",
-                    strategy_name="Circular Orchestrator (5 стратегий)",
-                    tcp_args=[],
-                    udp_args=[],
-                    raw_args=raw_args,
-                    speed_mbps=res.googlevideo_speed_mbps,
-                )
+                should_save = res.success
+                if not should_save:
+                    should_save = confirm_menu(
+                        "Тест circular не прошёл. Всё равно сохранить его и перезаписать текущую стратегию?",
+                        default=False,
+                        console=console,
+                    )
+                if should_save:
+                    save_youtube_strategy_state(
+                        load_state(),
+                        strategy_id="circular",
+                        strategy_name="Circular Orchestrator (5 стратегий)",
+                        tcp_args=[],
+                        udp_args=[],
+                        raw_args=raw_args,
+                        speed_mbps=res.googlevideo_speed_mbps,
+                        mode="circular",
+                    )
+                    _after_youtube_strategy_saved(bundle)
+                else:
+                    console.print("[dim]Предыдущая стратегия YouTube сохранена без изменений.[/dim]")
 
         elif ch == "telegram":
             prepare_module_binaries(["telegram"], force=False)
@@ -175,7 +233,7 @@ def run_settings_menu() -> str:
                         console.print(f"[{'green' if a_ok else 'red'}]{a_msg}[/{'green' if a_ok else 'red'}]")
 
         elif ch == "warp":
-            handle_warp_settings_submenu(modules)
+            handle_warp_settings_submenu()
 
         elif ch == "autostart":
             if not modules:

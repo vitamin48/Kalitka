@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import shlex
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -16,6 +18,9 @@ from core.engine import Winws2Engine
 from core.updater import BundlePaths
 
 logger = logging.getLogger(__name__)
+
+BLOCKCHECK_IDLE_TIMEOUT_SEC = 90.0
+BLOCKCHECK_TOTAL_TIMEOUT_SEC = 600.0
 
 
 def _to_cygwin_mixed_path(path: Path) -> str:
@@ -34,8 +39,7 @@ def parse_blockcheck2_strategies(output_lines: list[str]) -> list[list[str]]:
 
         # blockcheck2 outputs summary lines with winws2/nfqws2 flags or pure --lua-desync chains
         idx = clean.find("--lua-desync=")
-        # Check if there is a --payload= or --out-range= right before --lua-desync=
-        m = re.search(r"((?:--(?:payload|out-range|in-range|lua-desync|blob|filter-l7)=\S+\s*)+)", clean)
+        m = re.search(r"((?:--(?:payload|out-range|in-range|in-seq|out-seq|ip-id|lua-desync|blob)=\S+\s*)+)", clean)
         fragment = m.group(1).strip() if m else clean[idx:].strip()
 
         # Strip blockcheck domain/curl labels if trailing text exists
@@ -47,7 +51,8 @@ def parse_blockcheck2_strategies(output_lines: list[str]) -> list[list[str]]:
 
         for tok in parts:
             if tok.startswith("--"):
-                if tok.startswith(("--wf-", "--lua-init=", "--filter-tcp=", "--filter-udp=", "--hostlist")):
+                if tok.startswith(
+                        ("--wf-", "--lua-init=", "--filter-tcp=", "--filter-udp=", "--filter-l7=", "--hostlist")):
                     continue
                 tokens.append(tok)
 
@@ -59,6 +64,20 @@ def parse_blockcheck2_strategies(output_lines: list[str]) -> list[list[str]]:
 
     logger.info("Parsed %d candidate strategies from blockcheck2 output", len(candidates))
     return candidates
+
+
+def _stop_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def run_blockcheck2_for_youtube(
@@ -99,10 +118,46 @@ def run_blockcheck2_for_youtube(
         env=env,
     )
 
+    line_queue: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                line_queue.put(raw_line)
+        finally:
+            line_queue.put(None)
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+
+    start_ts = time.monotonic()
     try:
         with BLOCKCHECK_LOG_FILE.open("w", encoding="utf-8") as log_f:
-            assert proc.stdout is not None
-            for raw in proc.stdout:
+            while True:
+                elapsed = time.monotonic() - start_ts
+                if elapsed >= BLOCKCHECK_TOTAL_TIMEOUT_SEC:
+                    console.print(
+                        f"\n[yellow]blockcheck2 превысил общий таймаут ({int(BLOCKCHECK_TOTAL_TIMEOUT_SEC)} с) — останавливаю.[/yellow]"
+                    )
+                    logger.warning("blockcheck2 exceeded total timeout of %.0fs", BLOCKCHECK_TOTAL_TIMEOUT_SEC)
+                    _stop_proc(proc)
+                    break
+
+                wait_timeout = min(BLOCKCHECK_IDLE_TIMEOUT_SEC, BLOCKCHECK_TOTAL_TIMEOUT_SEC - elapsed)
+                try:
+                    raw = line_queue.get(timeout=max(0.5, wait_timeout))
+                except queue.Empty:
+                    console.print(
+                        f"\n[yellow]blockcheck2 не выводил данные {int(BLOCKCHECK_IDLE_TIMEOUT_SEC)} с (зависание) — останавливаю.[/yellow]"
+                    )
+                    logger.warning("blockcheck2 exceeded idle timeout of %.0fs", BLOCKCHECK_IDLE_TIMEOUT_SEC)
+                    _stop_proc(proc)
+                    break
+
+                if raw is None:
+                    break
+
                 line = raw.rstrip("\r\n")
                 output_lines.append(line)
                 log_f.write(line + "\n")
@@ -113,11 +168,14 @@ def run_blockcheck2_for_youtube(
                     console.print(f"  [dim]{line}[/dim]")
                 else:
                     console.print(f"  {line}", style="white")
-        proc.wait()
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        _stop_proc(proc)
     except KeyboardInterrupt:
         console.print("\n[yellow]blockcheck2 прерван пользователем.[/yellow]")
-        proc.terminate()
-        proc.wait(timeout=3)
+        _stop_proc(proc)
+    finally:
+        reader_thread.join(timeout=1.5)
 
     candidates = parse_blockcheck2_strategies(output_lines)
     if not candidates:

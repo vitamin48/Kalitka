@@ -197,6 +197,7 @@ class YouTubeDeepTester:
                 "format": "best[ext=mp4][height<=720]/18/95/94/b/bv*/ba",
                 "socket_timeout": 8,
                 "retries": 1,
+                "proxy": "",
                 "logger": _YtdlpLogger(),
             }
             if has_deno:

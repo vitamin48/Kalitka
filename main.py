@@ -13,10 +13,7 @@ from config.settings import (
     shutdown_logging,
 )
 from core.orchestrator import (
-    is_autostart_installed,
-    is_telegram_proxy_running,
-    is_warp_fully_up,
-    is_youtube_running,
+    get_services_snapshot,
     restart_combine_in_background,
     start_telegram_only,
     start_warp_only,
@@ -30,18 +27,6 @@ from ui.settings_menu import run_settings_menu
 from ui.shared import CHANNEL_URL, SERVICE_DISPLAY_NAMES, console, get_active_modules
 from ui.warp_ui import handle_services_control_menu
 from ui.wizard import run_automatic_wizard
-
-
-def _get_service_states(modules: list[str]) -> tuple[dict[str, bool], list[str]]:
-    states: dict[str, bool] = {}
-    if "youtube" in modules:
-        states["youtube"] = is_youtube_running()
-    if "telegram" in modules:
-        states["telegram"] = is_telegram_proxy_running()
-    if "warp" in modules:
-        states["warp"] = is_warp_fully_up()
-    stopped = [m for m, alive in states.items() if not alive]
-    return states, stopped
 
 
 def _start_stopped_services(modules: list[str], stopped: list[str]) -> None:
@@ -89,11 +74,12 @@ def main() -> int:
     while True:
         st = load_state()
         modules = get_active_modules(st)
+        snap = get_services_snapshot(modules, state=st)
         is_configured = bool(modules) and (
                 bool(st.get("selected_strategy_name"))
                 or bool(st.get("tg_secret"))
                 or WARP_CONFIG_FILE.exists()
-                or is_autostart_installed()
+                or snap.autostart_installed
         )
 
         if not is_configured:
@@ -115,7 +101,8 @@ def main() -> int:
                 box_title="МЕНЮ",
             )
         else:
-            svc_states, stopped = _get_service_states(modules)
+            svc_states = snap.service_states
+            stopped = snap.stopped
             status_badges = []
             for m in modules:
                 name = SERVICE_DISPLAY_NAMES.get(m, m)
@@ -130,7 +117,7 @@ def main() -> int:
 
             subtitle = (
                     " | ".join(status_badges)
-                    + f"\nАвтозапуск: {'[green]Да[/green]' if is_autostart_installed() else '[dim]Нет[/dim]'} | Канал: [dim]{CHANNEL_URL}[/dim]"
+                    + f"\nАвтозапуск: {'[green]Да[/green]' if snap.autostart_installed else '[dim]Нет[/dim]'} | Канал: [dim]{CHANNEL_URL}[/dim]"
                     + warning_line
             )
 
@@ -166,7 +153,7 @@ def main() -> int:
             continue
 
         if mode == "start_missing":
-            _, stopped = _get_service_states(modules)
+            stopped = get_services_snapshot(modules).stopped
             _start_stopped_services(modules, stopped)
             continue
 
