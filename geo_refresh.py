@@ -11,7 +11,6 @@ import psutil
 
 from bench.geo_picker import run_geo_picker
 from config.settings import (
-    APP_DIR,
     GEO_LOCK_FILE,
     GEO_LOG_FILE,
     GEO_OUTBOUNDS_FILE,
@@ -19,6 +18,7 @@ from config.settings import (
     load_state,
 )
 from core.orchestrator import get_combine_status, restart_singbox_only
+from core.updater import download_geo_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 
 HOURLY_REFRESH_SEC = 3600.0
@@ -145,6 +145,10 @@ def main() -> int:
             return 0
 
         logger.info("Starting geo refresh: %s", reason)
+        _, rs_warns = download_geo_rulesets(force=False, console=None)
+        for w in rs_warns:
+            logger.warning("geo ruleset warning: %s", w)
+
         ok, top, msg = run_geo_picker(sub_url=sub_url, manual_links=manual, console=None, save_on_success=True)
         if not ok or not top:
             logger.warning("Geo refresh failed (%s); keeping previous working config untouched.", msg)

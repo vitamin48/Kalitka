@@ -33,6 +33,7 @@ from core.updater import (
     check_and_update_tg_proxy,
     check_and_update_usque,
     discover_bundle_paths,
+    download_geo_rulesets,
     sync_runtime_configs,
 )
 from ui.shared import console, needs_winws2
@@ -216,5 +217,12 @@ def prepare_module_binaries(enabled_modules: list[str], force: bool = False) -> 
     if "warp" in enabled_modules or "geo" in enabled_modules:
         s_ok, s_msg, _ = check_and_update_singbox(force=force, console=console)
         console.print(f"  [{'green' if s_ok else 'red'}]{s_msg}[/{'green' if s_ok else 'red'}]")
+
+    if "geo" in enabled_modules:
+        geo_rs, geo_warns = download_geo_rulesets(force=force, console=console)
+        if geo_rs:
+            console.print(f"  [green]Списки itdoginfo (Геоблок): {', '.join(f'{k}.srs' for k in geo_rs)}.[/green]")
+        for w in geo_warns:
+            console.print(f"  [yellow]! {w}[/yellow]")
 
     return bundle

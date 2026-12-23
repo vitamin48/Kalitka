@@ -34,6 +34,8 @@ from config.settings import (
     DENO_API_URL,
     DENO_EXE,
     DENO_ZIP_URL,
+    ITDOG_GEOBLOCK_SRS_URL,
+    ITDOG_GOOGLE_AI_SRS_URL,
     LOCAL_DOMAINS_DISCORD,
     LOCAL_DOMAINS_GEO,
     LOCAL_DOMAINS_WARP,
@@ -66,6 +68,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 UPDATE_CHECK_TTL_SEC = 6 * 3600  # 6 hours cache for GitHub API version checks
+GEO_RULESET_TTL_SEC = 24 * 3600  # 24 hours cache for itdoginfo geoblock/google_ai .srs files
+
+GEO_RULESETS: tuple[tuple[str, str], ...] = (
+    ("geoblock", ITDOG_GEOBLOCK_SRS_URL),
+    ("google_ai", ITDOG_GOOGLE_AI_SRS_URL),
+)
 
 
 @dataclass
@@ -204,6 +212,12 @@ def _stream_download_with_progress(
             stream.raise_for_status()
             total_header = stream.headers.get("Content-Length")
             total_bytes = int(total_header) if (total_header and total_header.isdigit()) else None
+
+            if console is None:
+                with dest_path.open("wb") as f:
+                    for chunk in stream.iter_bytes(chunk_size=65536):
+                        f.write(chunk)
+                return
 
             progress = Progress(
                 SpinnerColumn(),
@@ -673,6 +687,50 @@ def download_selected_rulesets(
             logger.info("Downloaded rule-set %s -> %s", cid, dest)
         except Exception as exc:
             logger.warning("Failed to download rule-set %s: %s", cid, exc)
+            if dest.exists() and dest.stat().st_size > 32:
+                local_map[cid] = dest
+                warnings.append(f"{cid}.srs: ошибка обновления, используется локальная копия.")
+            else:
+                warnings.append(f"{cid}.srs: не удалось скачать ({exc}).")
+
+    return local_map, warnings
+
+
+def download_geo_rulesets(
+        force: bool = False,
+        console: Console | None = None,
+) -> tuple[dict[str, Path], list[str]]:
+    """Automatically download itdoginfo geoblock.srs and google_ai.srs locally (24h TTL, offline-safe)."""
+    ensure_app_dirs()
+    local_map: dict[str, Path] = {}
+    warnings: list[str] = []
+
+    for cid, url in GEO_RULESETS:
+        dest = RULESETS_DIR / f"{cid}.srs"
+        is_fresh = False
+        if dest.exists() and dest.stat().st_size > 32 and not force:
+            try:
+                is_fresh = (time.time() - dest.stat().st_mtime) < GEO_RULESET_TTL_SEC
+            except OSError:
+                is_fresh = False
+        if is_fresh:
+            local_map[cid] = dest
+            continue
+
+        tmp_dest = dest.with_suffix(".srs.tmp")
+        try:
+            _stream_download_with_progress(url, tmp_dest, f"Загрузка списка itdoginfo: {cid}.srs", console)
+            if tmp_dest.stat().st_size <= 32:
+                raise RuntimeError("скачанный .srs файл слишком мал")
+            os.replace(tmp_dest, dest)
+            local_map[cid] = dest
+            logger.info("Downloaded geo rule-set %s -> %s", cid, dest)
+        except Exception as exc:
+            try:
+                tmp_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            logger.warning("Failed to download geo rule-set %s: %s", cid, exc)
             if dest.exists() and dest.stat().st_size > 32:
                 local_map[cid] = dest
                 warnings.append(f"{cid}.srs: ошибка обновления, используется локальная копия.")

@@ -9,7 +9,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 from bench.geo_picker import run_geo_picker
-from config.settings import RUNTIME_DOMAINS_GEO, load_state, save_state
+from config.settings import RULESETS_DIR, RUNTIME_DOMAINS_GEO, load_state, save_state
 from core.orchestrator import (
     install_geo_updater_task,
     is_geo_updater_installed,
@@ -18,6 +18,7 @@ from core.orchestrator import (
     restart_singbox_only,
 )
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
+from core.updater import GEO_RULESETS
 from modules.router_singbox import load_geo_outbounds_data, validate_singbox_config, write_singbox_config
 from modules.subscription import SUPPORTED_SCHEMES
 from ui.preflight import prepare_module_binaries
@@ -27,8 +28,8 @@ from ui.shared import console, get_active_modules
 def show_geo_warning() -> None:
     console.print(Panel(
         "[bold yellow]ВАЖНО О МОДУЛЕ «ГЕОБЛОК / СВОЯ ПОДПИСКА»[/bold yellow]\n\n"
-        "• Через этот маршрут идут [bold]СТРОГО домены из белого списка[/bold] "
-        f"([cyan]{RUNTIME_DOMAINS_GEO.name}[/cyan]: AI Studio, Gemini, OpenAI, Claude, Notion и др.).\n"
+        "• Через этот маршрут идут списки [bold]itdoginfo[/bold] ([cyan]geoblock.srs[/cyan] + [cyan]google_ai.srs[/cyan]) "
+        f"и ваш ручной файл [cyan]{RUNTIME_DOMAINS_GEO.name}[/cyan].\n"
         "• Российские сайты, банки, Госуслуги и остальной интернет [bold]НЕ[/bold] проходят через эту подписку.\n"
         "• Если вы используете [bold]публичную[/bold] бесплатную подписку — помните, что её выходными серверами "
         "управляют неизвестные лица. Используйте на свой страх и риск; для важных аккаунтов лучше завести "
@@ -152,6 +153,15 @@ def _print_saved_geo_nodes() -> None:
     console.print(table)
 
 
+def _geo_rulesets_status_text() -> str:
+    parts = []
+    for cid, _ in GEO_RULESETS:
+        p = RULESETS_DIR / f"{cid}.srs"
+        ok = p.exists() and p.stat().st_size > 32
+        parts.append(f"{cid}.srs: {'[green]OK[/green]' if ok else '[yellow]нет[/yellow]'}")
+    return " | ".join(parts)
+
+
 def _offer_reload_singbox(modules: list[str]) -> None:
     _, sb_alive, _ = is_warp_running()
     if sb_alive and confirm_menu(
@@ -198,7 +208,7 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True) -> bool:
     if sb_ok:
         console.print("[green][OK] Конфигурация sing-box с узлами Геоблока проверена успешно![/green]")
         console.print(
-            "[dim]После запуска подождите 10–15 сек, пока urltest выберет лучший узел; для браузера может понадобиться полностью перезапустить вкладку AI Studio / Gemini.[/dim]"
+            "[dim]После запуска подождите 10–15 сек, пока urltest выберет лучший узел; для браузера может понадобиться перезагрузить вкладку.[/dim]"
         )
     else:
         console.print(f"[red]Ошибка проверки sing-box: {sb_msg}[/red]")
@@ -224,7 +234,7 @@ def handle_geo_settings_submenu() -> None:
                 ("sources", "Задать / изменить ссылку подписки или ручные ключи"),
                 ("refresh", "Обновить подписку и прогнать 3-этапный фильтр прямо сейчас"),
                 ("show_top", f"Показать текущий топ-{ok_cnt} серверов (без секретов)"),
-                ("edit_domains", f"Открыть {RUNTIME_DOMAINS_GEO.name} в Блокноте и пересобрать sing-box"),
+                ("edit_domains", f"Открыть ручной список {RUNTIME_DOMAINS_GEO.name} в Блокноте и пересобрать sing-box"),
                 ("toggle_task", f"Автообновление (каждый час + 0 живых): {'Выключить' if task_on else 'Включить'}"),
                 ("back", "Назад в Настройки"),
             ],
@@ -233,7 +243,8 @@ def handle_geo_settings_submenu() -> None:
             subtitle=(
                 f"Источник: {'URL подписки' if has_url else (f'ручные ({manual_cnt})' if manual_cnt else 'не задан')} | "
                 f"Узлов: [cyan]{ok_cnt}/{tot_cnt}[/cyan] | Обновлено: {last_str}\n"
-                f"Автообновление (KalitkaGeoUpdater): {'[green]Вкл[/green]' if task_on else '[dim]Выкл[/dim]'}"
+                f"Автосписки itdoginfo: {_geo_rulesets_status_text()} | "
+                f"Автообновление: {'[green]Вкл[/green]' if task_on else '[dim]Выкл[/dim]'}"
             ),
             allow_esc=True,
             esc_value="back",

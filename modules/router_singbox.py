@@ -23,7 +23,7 @@ from config.settings import (
     save_state,
 )
 from core.dns_helper import DOH_PROVIDERS, probe_working_doh_provider
-from core.updater import load_geosite_catalog
+from core.updater import GEO_RULESETS, load_geosite_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
     - Own bypass executables -> direct (placed ABOVE hijack-dns to avoid DNS interception)
     - RU domains, private IPs -> direct (and RU TLDs pinned to dns-direct before FakeIP)
     - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
-    - Geo whitelist (domains_geo.txt) -> reject UDP/443 (QUIC fallback to TCP HTTP/2) + geo-out ABOVE WARP
+    - Geoblock (itdoginfo geoblock.srs + google_ai.srs + domains_geo.txt) -> reject UDP/443 + geo-out ABOVE WARP
     - Telegram web domains -> ALWAYS via warp-out when WARP is enabled
     - Telegram + WARP -> UDP calls from Telegram go to warp-out (TCP stays on tg-ws-proxy)
     - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
@@ -167,9 +167,24 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
         clean_ob.pop("bind_interface", None)
         geo_outbounds.append(clean_ob)
         geo_tags.append(tag)
-    geo_active = bool("geo" in enabled_modules and geo_tags and geo_domains)
 
     rule_sets: list[dict] = []
+    geo_rule_tags: list[str] = []
+    if "geo" in enabled_modules and geo_tags:
+        for cid, _ in GEO_RULESETS:
+            srs_path = RULESETS_DIR / f"{cid}.srs"
+            if srs_path.exists() and srs_path.stat().st_size > 32:
+                tag = f"rs-geo-{cid}"
+                rule_sets.append({
+                    "type": "local",
+                    "tag": tag,
+                    "format": "binary",
+                    "path": str(srs_path),
+                })
+                geo_rule_tags.append(tag)
+
+    geo_active = bool("geo" in enabled_modules and geo_tags and (geo_domains or geo_rule_tags))
+
     active_rule_tags: list[str] = []
     dns_safe_rule_tags: list[str] = []
     for cid in selected_geosites:
@@ -215,17 +230,27 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
         route_rules.append({"domain_suffix": dc_domains, "outbound": "direct"})
         dns_rules.append({"domain_suffix": dc_domains, "server": "dns-direct"})
 
-    # Geoblock whitelist goes ABOVE WARP/russia_inside so AI Studio/OpenAI/Claude never hit loc=RU WARP
+    # Geoblock (itdoginfo geoblock.srs + google_ai.srs + custom domains_geo.txt) goes ABOVE WARP/russia_inside
     if geo_active:
-        # Force browsers to drop QUIC (UDP 443) and fall back immediately to reliable TCP HTTP/2 over proxy
-        route_rules.append({
-            "domain_suffix": geo_domains,
-            "network": "udp",
-            "port": 443,
-            "action": "reject",
-        })
-        route_rules.append({"domain_suffix": geo_domains, "outbound": "geo-out"})
-        dns_rules.append({"domain_suffix": geo_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+        if geo_rule_tags:
+            route_rules.append({
+                "rule_set": geo_rule_tags,
+                "network": "udp",
+                "port": 443,
+                "action": "reject",
+            })
+            route_rules.append({"rule_set": geo_rule_tags, "outbound": "geo-out"})
+            dns_rules.append({"rule_set": geo_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+        if geo_domains:
+            # Force browsers to drop QUIC (UDP 443) and fall back immediately to reliable TCP HTTP/2 over proxy
+            route_rules.append({
+                "domain_suffix": geo_domains,
+                "network": "udp",
+                "port": 443,
+                "action": "reject",
+            })
+            route_rules.append({"domain_suffix": geo_domains, "outbound": "geo-out"})
+            dns_rules.append({"domain_suffix": geo_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
     # Always route Telegram web domains (e.g. telegram.org installer downloads, t.me) through WARP
     route_rules.append({

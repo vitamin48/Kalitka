@@ -31,7 +31,7 @@ from core.security_check import add_defender_exclusion, get_security_status, ope
 from core.service import complete_uninstall
 from core.shortcut import create_shortcuts, has_shortcuts, remove_shortcuts
 from core.ui_widgets import confirm_menu, offer_open_tg_link, pause_enter, select_menu
-from core.updater import BundlePaths, discover_bundle_paths, download_selected_rulesets
+from core.updater import BundlePaths, discover_bundle_paths, download_geo_rulesets, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import configure_telegram_module, ensure_tg_proxy_running, get_tg_proxy_link
 from ui.geo_ui import handle_geo_settings_submenu
@@ -313,6 +313,8 @@ def run_settings_menu() -> str:
                 if "warp" in modules:
                     download_selected_rulesets(state.get("warp_geosites") or ["russia_inside"], force=True,
                                                console=console)
+                if "geo" in modules:
+                    download_geo_rulesets(force=True, console=console)
             elif sub == "sac":
                 open_smart_app_control_settings()
             elif sub == "excl":

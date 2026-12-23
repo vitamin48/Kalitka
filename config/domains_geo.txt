@@ -1,5 +1,8 @@
-# Белый список доменов для 5-го модуля (Геоблок / Своя подписка)
-# Google AI Studio & Gemini (+ RPC, статика и авторизация, чтобы Google не видел RU IP ≠ Proxy IP)
+# Личный белый список доменов для 5-го модуля (Геоблок / Своя подписка)
+# Работает вместе с автоматическими списками itdoginfo (geoblock.srs + google_ai.srs).
+# Ваши строки сохраняются при обновлениях; новые базовые домены дописываются автоматически.
+
+# Google AI Studio, Gemini & Notebook (+ RPC, статика и авторизация, чтобы не было RU IP ≠ Proxy IP)
 aistudio.google.com
 generativelanguage.googleapis.com
 proactivebackend-pa.googleapis.com
@@ -35,6 +38,8 @@ ai.studio
 generativeai.google
 deepmind.google
 deepmind.com
+notebook.google
+notebook.google.com
 notebooklm.google
 notebooklm.google.com
 labs.google
@@ -50,8 +55,13 @@ oaiusercontent.com
 # Anthropic / Claude
 anthropic.com
 claude.ai
+claude.com
 
-# Прочие зарубежные сервисы с геоблоком
+# Прочие AI и зарубежные сервисы с геоблоком
+grok.com
+groq.com
+perplexity.ai
+build.nvidia.com
 notion.so
 notion.site
 spotify.com

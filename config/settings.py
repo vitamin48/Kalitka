@@ -31,6 +31,9 @@ TG_PROXY_ZIP_URL = "https://github.com/valnesfjord/tg-ws-proxy-rs/releases/lates
 USQUE_API_URL = "https://api.github.com/repos/Diniboy1123/usque/releases/latest"
 SINGBOX_API_URL = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
 
+ITDOG_GEOBLOCK_SRS_URL = "https://github.com/itdoginfo/allow-domains/releases/latest/download/geoblock.srs"
+ITDOG_GOOGLE_AI_SRS_URL = "https://github.com/itdoginfo/allow-domains/releases/latest/download/google_ai.srs"
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_CONFIG_DIR = PROJECT_ROOT / "config"
 
