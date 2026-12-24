@@ -164,8 +164,8 @@ def _check_and_prune_temp_nodes(
             use_bind = None
             continue
 
-        # Try to extract failing outbound index (outbounds[0] is direct, outbounds[1..] map to active_items)
-        m = re.search(r"outbounds\[(\d+)\]", err)
+        # Matches both "outbound[2]" (sing-box initialize error) and "outbounds[2]" (decode error)
+        m = re.search(r"outbounds?\[(\d+)\]", err)
         if m:
             ob_idx = int(m.group(1))
             node_idx = ob_idx - 1

@@ -11,6 +11,7 @@ import psutil
 
 from bench.geo_picker import run_geo_picker
 from config.settings import (
+    APP_DIR,
     GEO_LOCK_FILE,
     GEO_LOG_FILE,
     GEO_OUTBOUNDS_FILE,
@@ -22,8 +23,10 @@ from core.updater import download_geo_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 
 HOURLY_REFRESH_SEC = 3600.0
+FAILURE_BACKOFF_SEC = 900.0  # 15 min backoff after a failed refresh attempt
 STALE_LOCK_SEC = 900.0
 MIN_SINGBOX_UPTIME_SEC = 45.0
+_LAST_FAIL_FILE = APP_DIR / "geo_last_fail.ts"
 
 
 def _setup_geo_logger() -> logging.Logger:
@@ -56,6 +59,30 @@ def _acquire_lock() -> bool:
 def _release_lock() -> None:
     try:
         GEO_LOCK_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_in_failure_backoff() -> bool:
+    if not _LAST_FAIL_FILE.exists():
+        return False
+    try:
+        last_fail = float(_LAST_FAIL_FILE.read_text(encoding="ascii").strip())
+        return (time.time() - last_fail) < FAILURE_BACKOFF_SEC
+    except (OSError, ValueError):
+        return False
+
+
+def _mark_failure() -> None:
+    try:
+        _LAST_FAIL_FILE.write_text(f"{time.time():.3f}", encoding="ascii")
+    except OSError:
+        pass
+
+
+def _clear_failure() -> None:
+    try:
+        _LAST_FAIL_FILE.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -123,6 +150,10 @@ def main() -> int:
             logger.info("No geo subscription URL or manual links configured; skipping.")
             return 0
 
+        if not force and _is_in_failure_backoff():
+            logger.info("Geo refresh is in failure backoff (%ds); skipping this tick.", int(FAILURE_BACKOFF_SEC))
+            return 0
+
         status = get_combine_status()
         sb_pids = status.get("sing-box.exe") or []
         sb_uptime = _get_singbox_uptime_sec(sb_pids)
@@ -151,23 +182,33 @@ def main() -> int:
 
         ok, top, msg = run_geo_picker(sub_url=sub_url, manual_links=manual, console=None, save_on_success=True)
         if not ok or not top:
-            logger.warning("Geo refresh failed (%s); keeping previous working config untouched.", msg)
+            _mark_failure()
+            logger.warning("Geo refresh failed (%s); backoff %ds, keeping previous working config untouched.", msg,
+                           int(FAILURE_BACKOFF_SEC))
             return 1
 
+        _clear_failure()
         fresh_state = load_state()
-        cfg_path = write_singbox_config(fresh_state, modules)
+        fresh_mods = [m for m in (fresh_state.get("enabled_modules") or []) if m != "discord"]
+        if "geo" not in fresh_mods or "warp" not in fresh_mods:
+            logger.info("geo/warp disabled while refresh was running; skipping reload.")
+            return 0
+
+        cfg_path = write_singbox_config(fresh_state, fresh_mods)
         v_ok, v_msg = validate_singbox_config(cfg_path)
         if not v_ok:
+            _mark_failure()
             logger.error("Generated sing-box config failed validation: %s", v_msg)
             return 1
 
-        if sb_pids:
-            r_ok, r_msg = restart_singbox_only(modules)
+        if get_combine_status().get("sing-box.exe"):
+            r_ok, r_msg = restart_singbox_only(fresh_mods)
             logger.info("sing-box reload result: ok=%s msg=%s", r_ok, r_msg)
         else:
             logger.info("sing-box is not currently running; config updated for next start.")
         return 0
     except Exception as exc:
+        _mark_failure()
         logger.exception("Unhandled error in geo_refresh: %s", exc)
         return 1
     finally:

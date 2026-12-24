@@ -253,7 +253,12 @@ def _parse_vless(uri: str) -> tuple[ParsedNode | None, str]:
     }
     flow = _q1(params, "flow")
     if flow and transport is None:
-        outbound["flow"] = flow
+        flow_low = flow.lower()
+        # sing-box supports only xtls-rprx-vision (normalize xray's -udp443 suffix)
+        if flow_low in ("xtls-rprx-vision", "xtls-rprx-vision-udp443"):
+            outbound["flow"] = "xtls-rprx-vision"
+        else:
+            logger.debug("Skipping unsupported VLESS flow '%s' for %s:%s", flow, host, port)
     if tls:
         outbound["tls"] = tls
     if transport:

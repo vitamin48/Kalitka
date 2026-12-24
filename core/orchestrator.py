@@ -31,13 +31,14 @@ from config.settings import (
     USQUE_LOG_FILE,
     WARP_CONFIG_FILE,
     load_state,
+    save_state,
 )
 from core.engine import Winws2Engine, build_winws2_args
 from core.updater import BundlePaths, discover_bundle_paths
 from modules.discord import build_discord_raw_args
 from modules.router_singbox import write_singbox_config
 from modules.telegram import build_tg_proxy_args, check_tg_proxy_alive, ensure_tg_proxy_running
-from modules.warp import build_usque_args
+from modules.warp import build_usque_args, get_free_warp_port
 from modules.youtube import build_youtube_raw_args
 
 logger = logging.getLogger(__name__)
@@ -370,12 +371,32 @@ def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
     return stopped
 
 
-def _wait_local_port(port: int, timeout_sec: float = 5.0) -> bool:
+def _is_local_port_free(port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", port))
+            return True
+    except OSError:
+        return False
+
+
+def _wait_local_port_free(port: int, timeout_sec: float = 4.0) -> bool:
     deadline = time.perf_counter() + timeout_sec
     while time.perf_counter() < deadline:
+        if _is_local_port_free(port):
+            return True
+        time.sleep(0.2)
+    return _is_local_port_free(port)
+
+
+def _wait_local_port(port: int, timeout_sec: float = 5.0, proc: subprocess.Popen | None = None) -> bool:
+    deadline = time.perf_counter() + timeout_sec
+    while time.perf_counter() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.3):
-                return True
+                return proc is None or proc.poll() is None
         except OSError:
             time.sleep(0.2)
     return False
@@ -411,7 +432,7 @@ def restart_singbox_only(enabled_modules: list[str] | None = None) -> tuple[bool
 
 
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Start ONLY usque.exe -> sing-box.exe in detached background and verify kalitka-tun comes Up."""
+    """Start ONLY usque.exe -> sing-box.exe in detached background and verify both stay alive."""
     if not USQUE_EXE.exists():
         return False, "usque.exe не найден. Запустите «Быструю настройку» или обновите движки."
     if not SINGBOX_EXE.exists():
@@ -433,17 +454,31 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
         _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
     _flush_dns_cache()
 
+    warp_port = int(state.get("warp_socks_port") or 1080)
+    if not _wait_local_port_free(warp_port, timeout_sec=4.0):
+        new_port = get_free_warp_port(max(1081, warp_port + 1))
+        logger.warning(
+            "WARP SOCKS5 port %d is still busy after stopping own processes; switching to free port %d",
+            warp_port, new_port,
+        )
+        warp_port = new_port
+        state["warp_socks_port"] = warp_port
+        save_state(state)
+
     cfg_path = write_singbox_config(state, modules)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
 
-    usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
+    usque_cmd = [str(USQUE_EXE)] + build_usque_args(state, socks_port=warp_port)
     logger.info("Starting WARP usque: %s", usque_cmd)
     with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
-        subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True)
+        usque_proc = subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags,
+                                      close_fds=True)
 
-    warp_port = int(state.get("warp_socks_port") or 1080)
-    if not _wait_local_port(warp_port, timeout_sec=5.0):
+    if not _wait_local_port(warp_port, timeout_sec=5.0, proc=usque_proc):
+        rc = usque_proc.poll()
         _stop_targets(("usque.exe",))
+        if rc is not None:
+            return False, f"usque.exe завершился сразу (код {rc}) на порту {warp_port}. Проверьте {USQUE_LOG_FILE}."
         return False, f"usque.exe не открыл локальный SOCKS5 порт {warp_port}. Проверьте {USQUE_LOG_FILE}."
 
     time.sleep(0.4)
@@ -453,8 +488,10 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
 
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
     if up:
-        logger.info("kalitka-tun came Up in %.2fs", elapsed)
-        return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({elapsed:.1f} с)."
+        if usque_proc.poll() is not None:
+            return False, f"kalitka-tun поднялся, но usque.exe завершился (код {usque_proc.returncode}). Проверьте {USQUE_LOG_FILE}."
+        logger.info("kalitka-tun came Up in %.2fs (usque port %d alive)", elapsed, warp_port)
+        return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({elapsed:.1f} с, порт {warp_port})."
 
     if sb_proc.poll() is not None:
         return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
