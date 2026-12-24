@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from rich.panel import Panel
+from rich.prompt import Prompt
 
 from bench.tester import YouTubeDeepTester
 from config.settings import GEO_OUTBOUNDS_FILE, USQUE_LOG_FILE, WARP_CONFIG_FILE, load_state
@@ -64,9 +65,51 @@ def _usque_log_has_udp_unreachable() -> bool:
         return False
 
 
+def _ask_report_hours() -> tuple[bool, float | None]:
+    """Return (proceed, hours). hours=None means all logs."""
+    choice = select_menu(
+        title="За какой период собрать логи в отчёт?",
+        options=[
+            ("all", "Все логи (до 20 МБ)"),
+            ("1", "За последний 1 час"),
+            ("2", "За последние 2 часа"),
+            ("6", "За последние 6 часов"),
+            ("24", "За последние 24 часа"),
+            ("custom", "Указать другое количество часов..."),
+            ("cancel", "Отмена"),
+        ],
+        default_index=0,
+        console=console,
+        allow_esc=True,
+        esc_value="cancel",
+        box_title="ОТЧЁТ",
+    )
+    if choice == "cancel":
+        return False, None
+    if choice == "all":
+        return True, None
+    if choice in ("1", "2", "6", "24"):
+        return True, float(choice)
+
+    raw = Prompt.ask("Введите количество последних часов (например, 0.5, 2, 12)", default="2").strip().replace(",", ".")
+    try:
+        val = float(raw)
+        if val <= 0:
+            raise ValueError("must be > 0")
+        return True, val
+    except ValueError:
+        console.print("[yellow]Некорректное число часов — сбор отчёта отменён.[/yellow]")
+        return False, None
+
+
 def handle_create_diagnostic_report() -> None:
-    console.print("\n[cyan][*] Собираю обезличенный отчёт диагностики (до 20 МБ)...[/cyan]")
-    ok, zip_path, msg = build_diagnostic_report()
+    proceed, hours = _ask_report_hours()
+    if not proceed:
+        return
+
+    period_text = f"за последние {hours:g} ч." if hours is not None else "все (до 20 МБ)"
+    console.print(f"\n[cyan][*] Собираю обезличенный отчёт диагностики ({period_text})...[/cyan]")
+    ok, zip_path, msg = build_diagnostic_report(hours=hours)
     console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
     if not ok or zip_path is None:
         return

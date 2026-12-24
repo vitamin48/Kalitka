@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -36,6 +36,11 @@ logger = logging.getLogger(__name__)
 
 MAX_TOTAL_RAW_BYTES = 20 * 1024 * 1024  # 20 MB uncompressed cap
 TG_CLIENT_PROCESS_NAMES = {"telegram.exe", "ayugram.exe", "unigram.exe"}
+
+_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})")
+_SINGBOX_TS_RE = re.compile(r"^([+-]\d{2})(\d{2})\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+_STD_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+_SLASH_TS_RE = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
 
 _GENERIC_USER_WORDS = {
     "user",
@@ -201,6 +206,47 @@ def _sanitize_singbox_config_json(raw_text: str) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+def _parse_log_line_utc(line: str, local_tz: timezone) -> datetime | None:
+    """Parse timestamps from Kalitka, sing-box, usque, and tg-ws-proxy logs into UTC datetime."""
+    m = _ISO_TS_RE.match(line)
+    if m:
+        dt_part, tz_part = m.group(1), m.group(2)
+        if tz_part == "Z":
+            tz_part = "+00:00"
+        elif len(tz_part) == 5 and ":" not in tz_part:
+            tz_part = f"{tz_part[:3]}:{tz_part[3:]}"
+        try:
+            return datetime.fromisoformat(f"{dt_part}{tz_part}").astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    m = _SINGBOX_TS_RE.match(line)
+    if m:
+        off_h, off_m, dt_part = m.group(1), m.group(2), m.group(3)
+        sign = 1 if off_h.startswith("+") else -1
+        tz = timezone(timedelta(hours=sign * int(off_h[1:]), minutes=sign * int(off_m)))
+        try:
+            return datetime.strptime(dt_part, "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz).astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    m = _STD_TS_RE.match(line)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=local_tz).astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    m = _SLASH_TS_RE.match(line)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").replace(tzinfo=local_tz).astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    return None
+
+
 def _read_tail_bytes(path: Path, max_bytes: int) -> bytes:
     size = path.stat().st_size
     if size <= max_bytes:
@@ -214,11 +260,56 @@ def _read_tail_bytes(path: Path, max_bytes: int) -> bytes:
     return header + (chunk[nl + 1:] if nl != -1 else chunk)
 
 
-def _allocate_log_budgets(existing_logs: list[tuple[str, Path]], total_budget: int) -> dict[str, int]:
+def _trim_utf8_tail(data: bytes, max_bytes: int, note: str = "") -> bytes:
+    if len(data) <= max_bytes:
+        return data
+    chunk = data[len(data) - max_bytes:]
+    nl = chunk.find(b"\n")
+    prefix = (note or f"--- [TRUNCATED: kept last {max_bytes} of {len(data)} bytes] ---\n").encode("utf-8")
+    return prefix + (chunk[nl + 1:] if nl != -1 else chunk)
+
+
+def _filter_log_since(path: Path, cutoff_utc: datetime, hours: float, max_bytes: int) -> bytes:
+    """Stream-filter log entries at or after cutoff_utc (keeps continuation/traceback lines)."""
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    cutoff_local_str = cutoff_utc.astimezone(local_tz).strftime("%Y-%m-%d %H:%M:%S")
+    hours_label = f"{hours:g}"
+
+    saw_any_ts = False
+    keep_current = False
+    kept_lines: list[str] = []
+
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            dt = _parse_log_line_utc(line, local_tz)
+            if dt is not None:
+                saw_any_ts = True
+                keep_current = dt >= cutoff_utc
+            if keep_current:
+                kept_lines.append(line)
+
+    if not saw_any_ts:
+        mtime_utc = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        if mtime_utc < cutoff_utc:
+            mtime_local = mtime_utc.astimezone(local_tz).strftime("%Y-%m-%d %H:%M:%S")
+            return f"--- [NO ENTRIES IN LAST {hours_label}h (no timestamps; file last modified {mtime_local})] ---\n".encode(
+                "utf-8")
+        raw = _read_tail_bytes(path, max_bytes)
+        header = f"--- [NO TIMESTAMPS IN FILE; included tail (modified within last {hours_label}h)] ---\n".encode(
+            "utf-8")
+        return header + raw
+
+    if not kept_lines:
+        return f"--- [NO ENTRIES IN LAST {hours_label}h (since {cutoff_local_str})] ---\n".encode("utf-8")
+
+    header = f"--- [FILTERED: entries for last {hours_label}h (since {cutoff_local_str})] ---\n"
+    return (header + "".join(kept_lines)).encode("utf-8")
+
+
+def _allocate_size_budgets(sizes: dict[str, int], total_budget: int) -> dict[str, int]:
     """Fairly split remaining raw-byte budget so one huge log does not starve the others."""
-    sizes = {arc_name: path.stat().st_size for arc_name, path in existing_logs}
     if sum(sizes.values()) <= total_budget:
-        return sizes
+        return dict(sizes)
 
     budgets: dict[str, int] = {}
     remaining = total_budget
@@ -258,7 +349,7 @@ def _get_net_adapters_summary() -> str:
         return "<unavailable>"
 
 
-def _build_summary_text(state: dict) -> str:
+def _build_summary_text(state: dict, window_label: str) -> str:
     sec = get_security_status()
     comp = check_competitors(own_winws2_running=bool(get_combine_status().get("winws2.exe")), check_tuns=True)
     diag = diagnose_youtube_dns("www.youtube.com")
@@ -268,6 +359,7 @@ def _build_summary_text(state: dict) -> str:
     lines = [
         f"Kalitka Diagnostic Report ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
         "=" * 64,
+        f"Log window        : {window_label}",
         f"OS                : {platform.system()} {platform.release()} ({platform.version()})",
         f"Python            : {sys.version.split()[0]}",
         f"Enabled modules   : {state.get('enabled_modules')}",
@@ -287,7 +379,7 @@ def _build_summary_text(state: dict) -> str:
         f"YouTube strategy  : {state.get('selected_strategy_name')} ({state.get('last_speed_mbps')} Mbps)",
         f"WARP SNI / top3   : sni={state.get('warp_sni')}, h2={state.get('warp_http2')}, speed={state.get('warp_speed_mbps')}, top3={state.get('warp_top_snis')}",
         f"WARP geosites     : {state.get('warp_geosites')}",
-        f"DNS www.youtube.com: ok={diag.ok}, spoofed={diag.is_spoofed}, system={diag.system_ips}, doh={diag.doh_ips}, err={diag.error}",
+        f"DNS www.youtube.com: ok={diag.ok}, spoofed={diag.is_spoofed}, blocked={diag.dns_blocked}, system={diag.system_ips}, doh={diag.doh_ips}, err={diag.error}",
         "",
         "Network Adapters:",
         _get_net_adapters_summary(),
@@ -295,11 +387,22 @@ def _build_summary_text(state: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_diagnostic_report() -> tuple[bool, Path | None, str]:
+def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | None, str]:
     """
     Create a sanitized ZIP diagnostic report on Desktop (<= 20 MB uncompressed before zipping).
+    If hours is provided (> 0), only log entries from the last `hours` hours are included.
     Never includes warp_config.json private key, geo subscription URL, or proxy node credentials.
     """
+    use_window = hours is not None and hours > 0
+    now_local = datetime.now().astimezone()
+    cutoff_utc: datetime | None = None
+    if use_window and hours is not None:
+        cutoff_utc = now_local.astimezone(timezone.utc) - timedelta(hours=hours)
+        since_local = cutoff_utc.astimezone(now_local.tzinfo).strftime("%Y-%m-%d %H:%M:%S")
+        window_label = f"last {hours:g}h (since {since_local})"
+    else:
+        window_label = "all (up to 20 MB raw)"
+
     state = load_state()
     extra_secrets: list[str] = []
     for key in ("tg_secret", "geo_clash_api_secret", "geo_sub_url"):
@@ -320,7 +423,7 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
         sanitized_state["geo_manual_links"] = [f"<REDACTED:{len(sanitized_state['geo_manual_links'])}>"]
 
     static_entries: list[tuple[str, bytes]] = [
-        ("summary.txt", sanitize_text(_build_summary_text(state), extra_secrets).encode("utf-8")),
+        ("summary.txt", sanitize_text(_build_summary_text(state, window_label), extra_secrets).encode("utf-8")),
         ("state_sanitized.json",
          sanitize_text(json.dumps(sanitized_state, ensure_ascii=False, indent=2), extra_secrets).encode("utf-8")),
     ]
@@ -337,12 +440,21 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
     remaining_budget = max(0, MAX_TOTAL_RAW_BYTES - used_bytes)
 
     existing_logs = [(arc, p) for arc, p in LOG_FILES if p.exists() and p.is_file()]
-    budgets = _allocate_log_budgets(existing_logs, remaining_budget)
+    raw_log_blobs: dict[str, bytes] = {}
+    if cutoff_utc is not None and hours is not None:
+        for arc_name, path in existing_logs:
+            raw_log_blobs[arc_name] = _filter_log_since(path, cutoff_utc, hours, remaining_budget)
+        sizes = {k: len(v) for k, v in raw_log_blobs.items()}
+        budgets = _allocate_size_budgets(sizes, remaining_budget)
+    else:
+        sizes = {arc_name: path.stat().st_size for arc_name, path in existing_logs}
+        budgets = _allocate_size_budgets(sizes, remaining_budget)
 
     desktop = get_desktop_dir()
     desktop.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
-    zip_path = desktop / f"kalitka-report-{stamp}.zip"
+    stamp = now_local.strftime("%Y%m%d-%H%M")
+    suffix = f"-{hours:g}h" if (use_window and hours is not None) else ""
+    zip_path = desktop / f"kalitka-report{suffix}-{stamp}.zip"
 
     total_raw_written = 0
     try:
@@ -355,7 +467,10 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
                 budget = budgets.get(arc_name, 0)
                 if budget <= 0:
                     continue
-                raw_chunk = _read_tail_bytes(path, budget)
+                if cutoff_utc is not None:
+                    raw_chunk = _trim_utf8_tail(raw_log_blobs[arc_name], budget)
+                else:
+                    raw_chunk = _read_tail_bytes(path, budget)
                 decoded = raw_chunk.decode("utf-8", errors="replace")
                 cleaned = sanitize_text(decoded, extra_secrets).encode("utf-8")
                 zf.writestr(arc_name, cleaned)
@@ -363,7 +478,10 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
 
         zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
         raw_mb = total_raw_written / (1024 * 1024)
-        logger.info("Created sanitized diagnostic report: %s (raw=%.2f MB, zip=%.2f MB)", zip_path, raw_mb, zip_size_mb)
+        logger.info(
+            "Created sanitized diagnostic report (%s): %s (raw=%.2f MB, zip=%.2f MB)",
+            window_label, zip_path, raw_mb, zip_size_mb,
+        )
 
         try:
             # Pass raw command string so list2cmdline does not escape quotes around paths with spaces
@@ -371,7 +489,7 @@ def build_diagnostic_report() -> tuple[bool, Path | None, str]:
         except Exception:
             pass
 
-        return True, zip_path, f"Отчёт создан ({raw_mb:.2f} МБ логов → {zip_size_mb:.2f} МБ .zip): {zip_path}"
+        return True, zip_path, f"Отчёт создан [{window_label}] ({raw_mb:.2f} МБ логов → {zip_size_mb:.2f} МБ .zip): {zip_path}"
     except Exception as exc:
         logger.exception("Failed to build diagnostic report: %s", exc)
         return False, None, f"Ошибка создания отчёта: {exc}"
