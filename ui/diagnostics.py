@@ -5,7 +5,7 @@ from datetime import datetime
 from rich.panel import Panel
 
 from bench.tester import YouTubeDeepTester
-from config.settings import GEO_OUTBOUNDS_FILE, WARP_CONFIG_FILE, load_state
+from config.settings import GEO_OUTBOUNDS_FILE, USQUE_LOG_FILE, WARP_CONFIG_FILE, load_state
 from core.orchestrator import (
     get_combine_status,
     is_adapter_up,
@@ -20,6 +20,8 @@ from core.orchestrator import (
     start_warp_only,
     start_youtube_only,
     stop_warp_only,
+    stop_youtube_only,
+    update_autostart_scripts_if_installed,
 )
 from core.process_guard import get_active_foreign_tun_adapters
 from core.report_builder import build_diagnostic_report, is_telegram_running
@@ -44,8 +46,22 @@ from ui.shared import (
     console,
     get_active_modules,
     open_channel,
+    switch_youtube_strategy_from_top,
 )
 from ui.warp_ui import apply_warp_sni_change_to_running, handle_services_control_menu
+
+
+def _usque_log_has_udp_unreachable() -> bool:
+    if not USQUE_LOG_FILE.exists():
+        return False
+    try:
+        size = USQUE_LOG_FILE.stat().st_size
+        with USQUE_LOG_FILE.open("rb") as f:
+            f.seek(max(0, size - 16384))
+            tail = f.read().decode("utf-8", errors="replace").lower()
+        return "network is unreachable" in tail and "udp" in tail
+    except OSError:
+        return False
 
 
 def handle_create_diagnostic_report() -> None:
@@ -158,6 +174,11 @@ def run_diagnostics_wizard() -> str:
                         f"  [green][OK][/green] YouTube: {res.youtube_ms:.0f} мс | googlevideo: {res.googlevideo_speed_mbps:.2f} Мбит/с")
                 else:
                     console.print(f"  [red][FAIL][/red] YouTube: {res.error}")
+                    if "protocol version" in (res.error or "").lower():
+                        console.print(
+                            "  [yellow][i] Ошибка TLSV1_ALERT_PROTOCOL_VERSION часто вызвана фейк-пакетами рядом с TUN/DPI — "
+                            "попробуйте переключить стратегию YouTube из топ-3 (лучше без фейков).[/yellow]"
+                        )
                     any_failed = True
 
         # Discord temporarily disabled
@@ -172,7 +193,8 @@ def run_diagnostics_wizard() -> str:
                 f"  [{'green' if alive else 'yellow'}][{'OK' if alive else 'STOP'}][/{'green' if alive else 'yellow'}] Telegram WS proxy 127.0.0.1:{port}")
             console.print(f"  [dim]Ссылка прокси: {link}[/dim]")
             if "warp" in modules:
-                console.print("  [dim]Звонки Telegram (UDP) автоматически маршрутизируются через WARP.[/dim]")
+                console.print(
+                    "  [dim]DC2/DC4 идут через tg-ws-proxy; прямой трафик/звонки Telegram направлены через WARP.[/dim]")
         elif "warp" in modules:
             console.print(
                 "  [dim]Telegram (чаты, медиа и звонки) автоматически направлен через WARP без локального прокси.[/dim]")
@@ -194,6 +216,11 @@ def run_diagnostics_wizard() -> str:
                 else:
                     console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
                     any_failed = True
+            if _usque_log_has_udp_unreachable():
+                console.print(
+                    "  [dim][i] В usque.log зафиксирован известный баг UDP SOCKS5 (usque#151); "
+                    "для сайтов WARP QUIC UDP/443 уже отключается автоматически (TCP HTTP/2).[/dim]"
+                )
 
         if "geo" in modules:
             ok_cnt = int(state.get("geo_last_ok_count") or 0)
@@ -220,6 +247,8 @@ def run_diagnostics_wizard() -> str:
         opts: list[tuple[str, str]] = []
         if stopped_services:
             opts.append(("start_stopped", f"Запустить остановленные сервисы ({', '.join(stopped_services)})"))
+        if "youtube" in modules and state.get("youtube_top_strategies"):
+            opts.append(("switch_yt", "Быстро переключить стратегию YouTube из сохранённых (топ-3)"))
         opts.append(("report", "Собрать обезличенный отчёт (.zip) для разработчика"))
         opts.append(("services_ctrl", "Управление сервисами (вкл/выкл YouTube, Telegram, WARP)"))
         if "geo" in modules:
@@ -278,6 +307,19 @@ def run_diagnostics_wizard() -> str:
             if "warp" in stopped_services:
                 ok, msg = start_warp_only(modules)
                 console.print(f"  [{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+            continue
+
+        if nxt == "switch_yt":
+            ok, msg = switch_youtube_strategy_from_top()
+            console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
+            if ok:
+                bundle = discover_bundle_paths()
+                update_autostart_scripts_if_installed(bundle, modules)
+                if confirm_menu("Перезапустить YouTube (winws2.exe) с новой стратегией прямо сейчас?",
+                                default=True, console=console):
+                    stop_youtube_only()
+                    s_ok, s_msg = start_youtube_only(bundle)
+                    console.print(f"[{'green' if s_ok else 'red'}]{s_msg}[/{'green' if s_ok else 'red'}]")
             continue
 
         if nxt == "report":

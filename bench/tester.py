@@ -156,6 +156,12 @@ def _collect_candidates(info: dict | None) -> list[_StreamCandidate]:
 class YouTubeDeepTester:
     """Deep tester: TLS/HTTP check on youtube.com + JS-solved googlevideo.com download via Deno + yt-dlp."""
 
+    def __init__(self) -> None:
+        self._cached_candidates: list[_StreamCandidate] = []
+
+    def clear_cache(self) -> None:
+        self._cached_candidates.clear()
+
     def _check_youtube_page(self) -> tuple[bool, int, float, str]:
         t0 = time.perf_counter()
         try:
@@ -314,6 +320,27 @@ class YouTubeDeepTester:
             logger.warning("googlevideo stream failed (%s) after %s bytes: %s", host, total, exc)
             return False, mbps, total, elapsed, host, f"googlevideo stall/error ({total} байт): {exc}"
 
+    def _probe_candidates(self, candidates: list[_StreamCandidate], res: DeepTestResult) -> tuple[bool, bool]:
+        """Return (ok, all_expired_http_403_410)."""
+        last_err = ""
+        expired_count = 0
+        for cand in candidates:
+            gv_ok, mbps, downloaded, elapsed, host, gv_err = self._measure_candidate(cand)
+            res.stream_host = host
+            res.googlevideo_ok = gv_ok
+            res.googlevideo_speed_mbps = mbps
+            res.downloaded_bytes = downloaded
+            res.elapsed_sec = elapsed
+            res.error = gv_err
+            if gv_ok:
+                return True, False
+            if "HTTP 403" in gv_err or "HTTP 410" in gv_err:
+                expired_count += 1
+            last_err = gv_err
+        res.error = last_err
+        all_expired = bool(candidates) and expired_count == len(candidates)
+        return False, all_expired
+
     def run_deep_test(self) -> DeepTestResult:
         res = DeepTestResult()
         yt_ok, yt_status, yt_ms, yt_err = self._check_youtube_page()
@@ -324,23 +351,23 @@ class YouTubeDeepTester:
             res.error = yt_err
             return res
 
+        # Reuse cached googlevideo URLs within one benchmark run to speed up testing and avoid yt-dlp bot checks
+        if self._cached_candidates:
+            logger.debug("Reusing %d cached googlevideo candidate(s)", len(self._cached_candidates))
+            ok, all_expired = self._probe_candidates(self._cached_candidates, res)
+            if ok:
+                return res
+            if all_expired:
+                logger.info("Cached googlevideo URLs expired (HTTP 403/410); refreshing via yt-dlp...")
+                self.clear_cache()
+            else:
+                return res
+
         candidates, ext_err = self._extract_candidates()
         if not candidates:
             res.error = ext_err
             return res
 
-        last_err = ""
-        for cand in candidates:
-            gv_ok, mbps, downloaded, elapsed, host, gv_err = self._measure_candidate(cand)
-            res.stream_host = host
-            res.googlevideo_ok = gv_ok
-            res.googlevideo_speed_mbps = mbps
-            res.downloaded_bytes = downloaded
-            res.elapsed_sec = elapsed
-            res.error = gv_err
-            if gv_ok:
-                return res
-            last_err = gv_err
-
-        res.error = last_err
+        self._cached_candidates = list(candidates)
+        self._probe_candidates(candidates, res)
         return res

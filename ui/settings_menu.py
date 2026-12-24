@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from bench.auto_picker import pick_best_strategy
+from bench.auto_picker import pick_top_strategies
 from bench.blockcheck import run_blockcheck2_for_youtube
 from bench.circular import test_circular_strategy
 from config.settings import (
@@ -48,6 +48,8 @@ from ui.shared import (
     open_channel,
     save_youtube_strategy_state,
     select_modules_menu,
+    serialize_youtube_strategy_entry,
+    switch_youtube_strategy_from_top,
 )
 from ui.warp_ui import handle_warp_settings_submenu
 
@@ -93,7 +95,7 @@ def run_settings_menu() -> str:
             title="Дополнительные настройки (для продвинутых):",
             options=[
                 ("modules", "Изменить набор модулей (YouTube / Telegram / WARP / Геоблок)"),
-                ("youtube", "Подобрать стратегию YouTube (каталог / blockcheck2 / circular)"),
+                ("youtube", "Подобрать стратегию YouTube (каталог / топ-3 / blockcheck2 / circular)"),
                 ("telegram", "Настроить Telegram-прокси (tg-ws-proxy-rs)"),
                 ("warp", "Настройки Cloudflare WARP (Топ-3 SNI / geosite / domains_warp.txt)"),
                 ("geo", "Настройки Геоблока / Подписки (URL/ключи, фильтр, domains_geo.txt, автообновление)"),
@@ -151,27 +153,55 @@ def run_settings_menu() -> str:
                 console.print("[cyan]Скрипты автозапуска обновлены под новый набор модулей.[/cyan]")
 
         elif ch == "youtube":
-            bundle = prepare_module_binaries(["youtube"], force=False)
-            if not bundle or not ensure_no_vpn_conflicts() or not ensure_no_competitors(allow_own_winws2=False,
-                                                                                        interactive_kill=True) or not ensure_dns_ready():
-                continue
+            st_yt = load_state()
+            yt_opts: list[tuple[str, str]] = [
+                ("catalog", "Каталог проверенных стратегий (12 шт., сохраняет топ-3)"),
+            ]
+            if st_yt.get("youtube_top_strategies"):
+                yt_opts.append(("switch_top", "Быстро переключить стратегию из сохранённых (топ-3)"))
+            yt_opts.extend([
+                ("blockcheck", "Официальный blockcheck2 (глубокий анализ канала, 2–6 мин)"),
+                ("circular", "Lua-оркестратор circular (5 стратегий, автопереключение на лету)"),
+                ("back", "Назад"),
+            ])
             sub = select_menu(
-                title="Выберите метод подбора YouTube:",
-                options=[
-                    ("catalog", "Каталог проверенных стратегий (12 шт., глубокий тест скорости)"),
-                    ("blockcheck", "Официальный blockcheck2 (глубокий анализ канала, 2–6 мин)"),
-                    ("circular", "Lua-оркестратор circular (5 стратегий, автопереключение на лету)"),
-                    ("back", "Назад"),
-                ],
+                title="Выберите метод подбора / переключения YouTube:",
+                options=yt_opts,
                 default_index=0,
                 console=console,
                 allow_esc=True,
                 esc_value="back",
                 box_title="НАСТРОЙКИ",
             )
+            if sub == "back":
+                continue
+            if sub == "switch_top":
+                ok, msg = switch_youtube_strategy_from_top()
+                console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
+                if ok:
+                    _after_youtube_strategy_saved(discover_bundle_paths())
+                continue
+
+            bundle = prepare_module_binaries(["youtube"], force=False)
+            if not bundle or not ensure_no_vpn_conflicts() or not ensure_no_competitors(allow_own_winws2=False,
+                                                                                        interactive_kill=True) or not ensure_dns_ready():
+                continue
             if sub == "catalog":
-                winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console)
-                if winner:
+                top_benchmarks = pick_top_strategies(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console,
+                                                     top_n=3)
+                if top_benchmarks:
+                    winner = top_benchmarks[0]
+                    top_entries = [
+                        serialize_youtube_strategy_entry(
+                            strategy_id=item.strategy.get("id", "catalog"),
+                            strategy_name=item.strategy.get("name", "catalog"),
+                            tcp_args=item.strategy.get("tcp_args", []),
+                            udp_args=item.strategy.get("udp_args", []),
+                            raw_args=[],
+                            speed_mbps=item.result.googlevideo_speed_mbps,
+                        )
+                        for item in top_benchmarks
+                    ]
                     save_youtube_strategy_state(
                         load_state(),
                         strategy_id=winner.strategy.get("id", "catalog"),
@@ -181,6 +211,7 @@ def run_settings_menu() -> str:
                         raw_args=[],
                         speed_mbps=winner.result.googlevideo_speed_mbps,
                         mode="catalog",
+                        top_strategies=top_entries,
                     )
                     _after_youtube_strategy_saved(bundle)
             elif sub == "blockcheck":
@@ -236,7 +267,7 @@ def run_settings_menu() -> str:
                 if "warp" in cur_mods:
                     write_singbox_config(st, cur_mods)
                     console.print(
-                        "[cyan]Связка активна: чаты через tg-ws-proxy, UDP-звонки Telegram автоматически через WARP.[/cyan]")
+                        "[cyan]Связка активна: чаты через tg-ws-proxy, прямой трафик и UDP-звонки Telegram через WARP.[/cyan]")
                 run_ok, run_msg = ensure_tg_proxy_running(st)
                 console.print(f"[{'green' if run_ok else 'red'}]{run_msg}[/{'green' if run_ok else 'red'}]")
                 if run_ok:

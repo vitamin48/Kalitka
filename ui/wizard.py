@@ -5,8 +5,9 @@ import time
 
 from rich.panel import Panel
 
-from bench.auto_picker import pick_best_strategy
+from bench.auto_picker import pick_top_strategies
 from bench.circular import test_circular_strategy
+from bench.tester import YouTubeDeepTester
 from config.settings import (
     RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
@@ -19,7 +20,10 @@ from core.orchestrator import (
     install_combine_autostart,
     is_any_combine_running,
     start_combine_foreground,
+    start_youtube_only,
     stop_all_combine_processes,
+    stop_youtube_only,
+    update_autostart_scripts_if_installed,
 )
 from core.security_check import get_security_status
 from core.service import get_service_status, stop_and_delete_service
@@ -47,9 +51,66 @@ from ui.shared import (
     open_channel,
     save_youtube_strategy_state,
     select_modules_menu,
+    serialize_youtube_strategy_entry,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) -> None:
+    """Quick post-start YouTube check alongside kalitka-tun; auto-fallbacks across saved top-3 if needed."""
+    if "youtube" not in modules or "warp" not in modules:
+        return
+
+    tester = YouTubeDeepTester()
+    time.sleep(1.5)
+    ok, status, ms, err = tester._check_youtube_page()
+    if ok:
+        console.print(f"[green][OK] Совместная проверка YouTube + WARP (TUN): {ms:.0f} мс (HTTP {status}).[/green]")
+        return
+
+    console.print(f"[yellow][!] После запуска WARP TUN проверка YouTube не прошла: {err}[/yellow]")
+    logger.warning("Post-start YouTube+TUN probe failed: %s", err)
+
+    state = load_state()
+    cur_id = str(state.get("selected_strategy_id") or "")
+    top3 = list(state.get("youtube_top_strategies") or [])
+    alternatives = [entry for entry in top3 if str(entry.get("id") or "") != cur_id]
+    if not alternatives:
+        console.print(
+            "[dim]Запасные стратегии в топ-3 отсутствуют — при необходимости переподберите в Настройках.[/dim]")
+        return
+
+    for alt in alternatives:
+        alt_name = str(alt.get("name") or alt.get("id"))
+        console.print(f"[cyan][*] Пробую запасную стратегию YouTube из топ-3: {alt_name}...[/cyan]")
+        save_youtube_strategy_state(
+            state,
+            strategy_id=str(alt.get("id") or "catalog"),
+            strategy_name=alt_name,
+            tcp_args=alt.get("tcp_args") or [],
+            udp_args=alt.get("udp_args") or [],
+            raw_args=alt.get("raw_args") or [],
+            speed_mbps=float(alt.get("speed_mbps") or 0.0),
+            mode="catalog",
+        )
+        stop_youtube_only()
+        s_ok, _ = start_youtube_only(bundle)
+        if not s_ok:
+            continue
+        time.sleep(1.2)
+        yt_ok, _, yt_ms, yt_err = tester._check_youtube_page()
+        if yt_ok:
+            update_autostart_scripts_if_installed(bundle, modules)
+            console.print(
+                f"[bold green][OK] YouTube заработал рядом с WARP TUN на стратегии '{alt_name}' ({yt_ms:.0f} мс)![/bold green]"
+            )
+            logger.info("Auto-switched YouTube strategy alongside TUN to %s", alt_name)
+            return
+        console.print(f"  [dim][FAIL] {yt_err}[/dim]")
+
+    console.print(
+        "[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с WARP TUN — проверьте Диагностику.[/yellow]")
 
 
 def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
@@ -171,10 +232,22 @@ def run_automatic_wizard() -> str:
             console.print("[red]Не удалось загрузить zapret-win-bundle для YouTube.[/red]")
             return "home"
         console.print("\n[bold cyan]=== Настройка модуля: YouTube (Zapret 2) ===[/bold cyan]")
-        winner = pick_best_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console)
+        top_benchmarks = pick_top_strategies(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console, top_n=3)
+        winner = top_benchmarks[0] if top_benchmarks else None
         state = load_state()
         yt_configured = False
         if winner and winner.result.success:
+            top_entries = [
+                serialize_youtube_strategy_entry(
+                    strategy_id=item.strategy.get("id", "catalog"),
+                    strategy_name=item.strategy.get("name", "catalog"),
+                    tcp_args=item.strategy.get("tcp_args", []),
+                    udp_args=item.strategy.get("udp_args", []),
+                    raw_args=[],
+                    speed_mbps=item.result.googlevideo_speed_mbps,
+                )
+                for item in top_benchmarks
+            ]
             save_youtube_strategy_state(
                 state,
                 strategy_id=winner.strategy.get("id", "catalog"),
@@ -184,6 +257,7 @@ def run_automatic_wizard() -> str:
                 raw_args=[],
                 speed_mbps=winner.result.googlevideo_speed_mbps,
                 mode="catalog",
+                top_strategies=top_entries,
             )
             yt_configured = True
         else:
@@ -199,6 +273,7 @@ def run_automatic_wizard() -> str:
                     raw_args=raw_args,
                     speed_mbps=circ_res.googlevideo_speed_mbps,
                     mode="circular",
+                    top_strategies=[],
                 )
                 yt_configured = True
             elif winner and winner.result.youtube_ok:
@@ -214,6 +289,7 @@ def run_automatic_wizard() -> str:
                     udp_args=winner.strategy.get("udp_args", []),
                     raw_args=[],
                     mode="catalog",
+                    top_strategies=[],
                 )
                 yt_configured = True
 
@@ -302,7 +378,7 @@ def run_automatic_wizard() -> str:
     # 5. Geoblock / Own Subscription (VLESS etc. paired with WARP)
     if "geo" in modules:
         console.print("\n[bold cyan]=== Настройка модуля: Геоблок / Своя подписка ===[/bold cyan]")
-        console.print(f"[dim]Белый список доменов: {RUNTIME_DOMAINS_GEO}[/dim]")
+        console.print(f"[dim]Ручной список доменов: {RUNTIME_DOMAINS_GEO}[/dim]")
         geo_ok = run_geo_setup_flow(modules, ask_sources=True)
         if not geo_ok:
             console.print(
@@ -340,6 +416,8 @@ def run_automatic_wizard() -> str:
     if act == "autostart":
         ok, msg = install_combine_autostart(bundle, modules)
         console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+        if ok:
+            _verify_youtube_with_singbox(bundle, modules)
         if ok and "telegram" in modules:
             st = load_state()
             link = get_tg_proxy_link(int(st.get("tg_port") or 1443), str(st.get("tg_secret") or ""))

@@ -6,9 +6,9 @@ import subprocess
 
 from rich.console import Console
 
-from config.settings import RUNTIME_DOMAINS_WARP, save_state
+from config.settings import RUNTIME_DOMAINS_WARP, load_state, save_state
 from core.report_builder import is_telegram_running
-from core.ui_widgets import checkbox_menu
+from core.ui_widgets import checkbox_menu, select_menu
 from core.updater import load_geosite_catalog
 
 logger = logging.getLogger(__name__)
@@ -111,6 +111,24 @@ def select_warp_geosites_menu(current: list[str], enabled_modules: list[str]) ->
     )
 
 
+def serialize_youtube_strategy_entry(
+        strategy_id: str,
+        strategy_name: str,
+        tcp_args: list[str] | None = None,
+        udp_args: list[str] | None = None,
+        raw_args: list[str] | None = None,
+        speed_mbps: float = 0.0,
+) -> dict:
+    return {
+        "id": strategy_id,
+        "name": strategy_name,
+        "tcp_args": list(tcp_args or []),
+        "udp_args": list(udp_args or []),
+        "raw_args": list(raw_args or []),
+        "speed_mbps": round(float(speed_mbps), 2),
+    }
+
+
 def save_youtube_strategy_state(
         state: dict,
         strategy_id: str,
@@ -120,8 +138,9 @@ def save_youtube_strategy_state(
         raw_args: list[str] | None = None,
         speed_mbps: float | None = None,
         mode: str | None = None,
+        top_strategies: list[dict] | None = None,
 ) -> None:
-    """Persist selected YouTube strategy parameters into state.json."""
+    """Persist selected YouTube strategy parameters (and optional top-3 list) into state.json."""
     state["selected_strategy_id"] = strategy_id
     state["selected_strategy_name"] = strategy_name
     if mode is not None:
@@ -131,4 +150,48 @@ def save_youtube_strategy_state(
     state["custom_raw_args"] = list(raw_args or [])
     if speed_mbps is not None:
         state["last_speed_mbps"] = float(speed_mbps)
+    if top_strategies is not None:
+        state["youtube_top_strategies"] = list(top_strategies)
     save_state(state)
+
+
+def switch_youtube_strategy_from_top() -> tuple[bool, str]:
+    """Allow quick switching between saved top-3 YouTube strategies without re-benchmarking."""
+    state = load_state()
+    top3 = list(state.get("youtube_top_strategies") or [])
+    if not top3:
+        return False, "Сохранённый список топ-3 стратегий YouTube пуст. Запустите подбор стратегий."
+
+    cur_id = str(state.get("selected_strategy_id") or "")
+    options: list[tuple[str, str]] = []
+    for idx, entry in enumerate(top3):
+        sid = str(entry.get("id") or "")
+        sname = str(entry.get("name") or sid)
+        spd = float(entry.get("speed_mbps") or 0.0)
+        mark = "  ← текущая" if sid == cur_id else ""
+        options.append((str(idx), f"{sname} ({spd:.2f} Мбит/с){mark}"))
+    options.append(("back", "Назад"))
+
+    picked = select_menu(
+        title="БЫСТРОЕ ПЕРЕКЛЮЧЕНИЕ СТРАТЕГИИ YOUTUBE (ТОП-3)",
+        options=options,
+        default_index=0,
+        console=console,
+        allow_esc=True,
+        esc_value="back",
+    )
+    if picked == "back":
+        return False, "Отменено."
+
+    chosen = top3[int(picked)]
+    save_youtube_strategy_state(
+        state,
+        strategy_id=str(chosen.get("id") or "catalog"),
+        strategy_name=str(chosen.get("name") or "catalog"),
+        tcp_args=chosen.get("tcp_args") or [],
+        udp_args=chosen.get("udp_args") or [],
+        raw_args=chosen.get("raw_args") or [],
+        speed_mbps=float(chosen.get("speed_mbps") or 0.0),
+        mode="catalog",
+    )
+    return True, f"Выбрана стратегия YouTube: {chosen.get('name')}."

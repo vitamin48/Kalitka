@@ -100,6 +100,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "custom_udp_args": [],
     "custom_raw_args": [],
     "last_speed_mbps": 0.0,
+    "youtube_top_strategies": [],
     # Discord (Zapret2)
     "discord_strategy_id": "discord_default",
     "discord_strategy_name": "Discord TCP+UDP (Fake + Multisplit)",

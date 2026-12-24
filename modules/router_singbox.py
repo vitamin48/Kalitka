@@ -133,10 +133,9 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
     - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
     - Geoblock (itdoginfo geoblock.srs + google_ai.srs + domains_geo.txt) -> reject UDP/443 + geo-out ABOVE WARP
     - Telegram web domains -> ALWAYS via warp-out when WARP is enabled
-    - Telegram + WARP -> UDP calls from Telegram go to warp-out (TCP stays on tg-ws-proxy)
+    - Telegram + WARP -> tg-ws-proxy.exe stays fast direct (DC2/DC4 WS); direct Telegram.exe TCP+UDP -> warp-out
     - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
-    - Selected local .srs rule_sets -> warp-out (only domain-only rule_sets are added to dns.rules for FakeIP)
-    - domains_warp.txt -> warp-out + FakeIP
+    - Selected local .srs rule_sets & domains_warp.txt -> reject UDP/443 (avoids usque#151 stalls) + warp-out
     """
     warp_socks_port = int(state.get("warp_socks_port") or 1080)
     selected_geosites = list(state.get("warp_geosites") or [])
@@ -263,39 +262,41 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
         "server": "dns-fakeip",
     })
 
-    # Automatic Telegram app routing inside WARP mode
+    # Route direct Telegram app TCP+UDP (fallback DC1/DC5/calls) through WARP;
+    # 127.0.0.1:1443 hits ip_is_private->direct and tg-ws-proxy.exe hits process_name->direct (fast DC2/DC4 WS)
+    route_rules.append({
+        "process_name": TELEGRAM_PROCESS_NAMES,
+        "outbound": "warp-out",
+    })
+    route_rules.append({
+        "ip_cidr": TELEGRAM_IP_CIDRS,
+        "outbound": "warp-out",
+    })
     if "telegram" in enabled_modules:
-        # Both Telegram (tg-ws-proxy) and WARP enabled: route only UDP (voice/video calls) through WARP
-        route_rules.append({
-            "process_name": TELEGRAM_PROCESS_NAMES,
-            "network": "udp",
-            "outbound": "warp-out",
-        })
-        route_rules.append({
-            "ip_cidr": TELEGRAM_IP_CIDRS,
-            "network": "udp",
-            "outbound": "warp-out",
-        })
         logger.info(
-            "sing-box rule: Telegram + WARP -> web domains + UDP calls via warp-out (TCP app stays on tg-ws-proxy)")
+            "sing-box rule: Telegram + WARP -> tg-ws-proxy stays direct (DC2/DC4 WS), direct Telegram app TCP+UDP -> warp-out")
     else:
-        # WARP only (no local Telegram proxy): route ALL Telegram app traffic (TCP + UDP) through WARP
-        route_rules.append({
-            "process_name": TELEGRAM_PROCESS_NAMES,
-            "outbound": "warp-out",
-        })
-        route_rules.append({
-            "ip_cidr": TELEGRAM_IP_CIDRS,
-            "outbound": "warp-out",
-        })
         logger.info("sing-box rule: WARP without Telegram proxy -> full Telegram traffic via warp-out")
 
     if active_rule_tags:
+        # Drop QUIC (UDP 443) on WARP sites so Instagram/Meta/X use TCP HTTP/2 immediately (avoids usque#151 UDP bug)
+        route_rules.append({
+            "rule_set": active_rule_tags,
+            "network": "udp",
+            "port": 443,
+            "action": "reject",
+        })
         route_rules.append({"rule_set": active_rule_tags, "outbound": "warp-out"})
     if dns_safe_rule_tags:
         dns_rules.append({"rule_set": dns_safe_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
     if warp_domains:
+        route_rules.append({
+            "domain_suffix": warp_domains,
+            "network": "udp",
+            "port": 443,
+            "action": "reject",
+        })
         route_rules.append({"domain_suffix": warp_domains, "outbound": "warp-out"})
         dns_rules.append({"domain_suffix": warp_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
