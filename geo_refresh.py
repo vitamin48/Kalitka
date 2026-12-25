@@ -143,6 +143,9 @@ def main() -> int:
         modules = [m for m in (state.get("enabled_modules") or []) if m != "discord"]
         if "geo" not in modules or "warp" not in modules:
             return 0
+        if not force and bool(state.get("geo_paused", False)):
+            logger.info("Geo module is paused by user; skipping refresh/reload.")
+            return 0
 
         sub_url = str(state.get("geo_sub_url") or "").strip()
         manual = list(state.get("geo_manual_links") or [])
@@ -192,6 +195,9 @@ def main() -> int:
         fresh_mods = [m for m in (fresh_state.get("enabled_modules") or []) if m != "discord"]
         if "geo" not in fresh_mods or "warp" not in fresh_mods:
             logger.info("geo/warp disabled while refresh was running; skipping reload.")
+            return 0
+        if not force and bool(fresh_state.get("geo_paused", False)):
+            logger.info("geo was paused while refresh was running; skipping sing-box reload.")
             return 0
 
         cfg_path = write_singbox_config(fresh_state, fresh_mods)

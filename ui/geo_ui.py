@@ -127,7 +127,7 @@ def configure_geo_sources() -> bool:
     return False
 
 
-def _print_saved_geo_nodes() -> None:
+def print_saved_geo_nodes() -> None:
     data = load_geo_outbounds_data()
     meta = data.get("meta") or []
     if not meta:
@@ -162,7 +162,7 @@ def _geo_rulesets_status_text() -> str:
     return " | ".join(parts)
 
 
-def _offer_reload_singbox(modules: list[str]) -> None:
+def offer_reload_singbox(modules: list[str]) -> None:
     _, sb_alive, _ = is_warp_running()
     if sb_alive and confirm_menu(
             "Перезапустить sing-box.exe для применения новых серверов/правил (2–5 сек, FakeIP сохранится)?",
@@ -173,7 +173,7 @@ def _offer_reload_singbox(modules: list[str]) -> None:
         console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
         if ok:
             console.print(
-                "[dim]Подождите 10–15 сек, пока sing-box (urltest) выберет рабочий узел — статус виден в «Диагностике».[/dim]"
+                "[dim]Подождите 10–15 сек, пока sing-box (urltest) выберет рабочий узел — статус виден в «Диагностика, логи».[/dim]"
             )
 
 
@@ -194,14 +194,12 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True) -> bool:
 
     st = load_state()
     cur_mods = get_active_modules(st)
-    changed = False
     for req in ("warp", "geo"):
         if req not in cur_mods:
             cur_mods.append(req)
-            changed = True
-    if changed:
-        st["enabled_modules"] = cur_mods
-        save_state(st)
+    st["enabled_modules"] = cur_mods
+    st["geo_paused"] = False
+    save_state(st)
 
     cfg_path = write_singbox_config(st, cur_mods)
     sb_ok, sb_msg = validate_singbox_config(cfg_path)
@@ -236,7 +234,7 @@ def handle_geo_settings_submenu() -> None:
                 ("show_top", f"Показать текущий топ-{ok_cnt} серверов (без секретов)"),
                 ("edit_domains", f"Открыть ручной список {RUNTIME_DOMAINS_GEO.name} в Блокноте и пересобрать sing-box"),
                 ("toggle_task", f"Автообновление (каждый час + 0 живых): {'Выключить' if task_on else 'Включить'}"),
-                ("back", "Назад в Настройки"),
+                ("back", "Назад"),
             ],
             default_index=1 if (has_url or manual_cnt) else 0,
             console=console,
@@ -258,14 +256,14 @@ def handle_geo_settings_submenu() -> None:
             if configure_geo_sources():
                 if confirm_menu("Сразу прогнать 3-этапный отбор серверов?", default=True, console=console):
                     if run_geo_setup_flow(modules, ask_sources=False):
-                        _offer_reload_singbox(get_active_modules(load_state()))
+                        offer_reload_singbox(get_active_modules(load_state()))
 
         elif sub == "refresh":
             if run_geo_setup_flow(modules, ask_sources=False):
-                _offer_reload_singbox(get_active_modules(load_state()))
+                offer_reload_singbox(get_active_modules(load_state()))
 
         elif sub == "show_top":
-            _print_saved_geo_nodes()
+            print_saved_geo_nodes()
             pause_enter(console, "Нажмите Enter для возврата...")
 
         elif sub == "edit_domains":
@@ -279,7 +277,7 @@ def handle_geo_settings_submenu() -> None:
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
                 if ok:
-                    _offer_reload_singbox(fresh_mods)
+                    offer_reload_singbox(fresh_mods)
             except Exception as exc:
                 console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")
 

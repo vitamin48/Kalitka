@@ -13,15 +13,19 @@ from config.settings import (
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
     RUNTIME_STRATEGIES_FILE,
+    WARP_CONFIG_FILE,
     load_state,
     save_state,
 )
 from core.orchestrator import (
     install_combine_autostart,
     is_any_combine_running,
+    is_autostart_installed,
     start_combine_foreground,
     start_youtube_only,
     stop_all_combine_processes,
+    stop_telegram_only,
+    stop_warp_only,
     stop_youtube_only,
     update_autostart_scripts_if_installed,
 )
@@ -29,9 +33,9 @@ from core.security_check import get_security_status
 from core.service import get_service_status, stop_and_delete_service
 from core.shortcut import create_shortcuts, has_all_shortcuts
 from core.ui_widgets import offer_open_tg_link, select_menu
-from core.updater import BundlePaths, download_selected_rulesets
+from core.updater import BundlePaths, discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
-from modules.telegram import configure_telegram_module, get_tg_proxy_link
+from modules.telegram import configure_telegram_module, ensure_tg_proxy_running, get_tg_proxy_link
 from modules.warp import ensure_warp_registered, pick_best_warp_profile
 from ui.geo_ui import run_geo_setup_flow
 from ui.preflight import (
@@ -57,7 +61,7 @@ from ui.shared import (
 logger = logging.getLogger(__name__)
 
 
-def _verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) -> None:
+def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) -> None:
     """Quick post-start YouTube check alongside kalitka-tun; auto-fallbacks across saved top-3 if needed."""
     if "youtube" not in modules or "warp" not in modules:
         return
@@ -78,7 +82,7 @@ def _verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str])
     alternatives = [entry for entry in top3 if str(entry.get("id") or "") != cur_id]
     if not alternatives:
         console.print(
-            "[dim]Запасные стратегии в топ-3 отсутствуют — при необходимости переподберите в Настройках.[/dim]")
+            "[dim]Запасные стратегии в топ-3 отсутствуют — при необходимости переподберите в «Настройки → Другое».[/dim]")
         return
 
     for alt in alternatives:
@@ -110,7 +114,298 @@ def _verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str])
         console.print(f"  [dim][FAIL] {yt_err}[/dim]")
 
     console.print(
-        "[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с WARP TUN — проверьте Диагностику.[/yellow]")
+        "[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с WARP TUN — проверьте «Диагностика, логи».[/yellow]")
+
+
+def setup_youtube_module(
+        bundle: BundlePaths | None = None,
+        is_reinstall: bool = False,
+        run_preflight: bool = True,
+        allow_skip: bool = False,
+) -> tuple[str, BundlePaths | None]:
+    """Install or fully reinstall the YouTube (Zapret 2) module."""
+    if run_preflight:
+        sec = get_security_status()
+        if not ensure_sac_allows_execution(sec, strict_auto=True):
+            return "home", bundle
+        stop_youtube_only()
+        if not ensure_no_vpn_conflicts():
+            return "home", bundle
+        if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
+            return "home", bundle
+        if not ensure_dns_ready():
+            return "home", bundle
+        bundle = prepare_module_binaries(["youtube"], force=is_reinstall)
+    elif bundle is None:
+        bundle = discover_bundle_paths()
+
+    if bundle is None:
+        console.print("[red]Не удалось загрузить zapret-win-bundle для YouTube.[/red]")
+        return "home", None
+
+    console.print("\n[bold cyan]=== Настройка модуля: YouTube (Zapret 2) ===[/bold cyan]")
+    top_benchmarks = pick_top_strategies(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console, top_n=3)
+    winner = top_benchmarks[0] if top_benchmarks else None
+    state = load_state()
+    yt_configured = False
+
+    if winner and winner.result.success:
+        top_entries = [
+            serialize_youtube_strategy_entry(
+                strategy_id=item.strategy.get("id", "catalog"),
+                strategy_name=item.strategy.get("name", "catalog"),
+                tcp_args=item.strategy.get("tcp_args", []),
+                udp_args=item.strategy.get("udp_args", []),
+                raw_args=[],
+                speed_mbps=item.result.googlevideo_speed_mbps,
+            )
+            for item in top_benchmarks
+        ]
+        save_youtube_strategy_state(
+            state,
+            strategy_id=winner.strategy.get("id", "catalog"),
+            strategy_name=winner.strategy.get("name", "catalog"),
+            tcp_args=winner.strategy.get("tcp_args", []),
+            udp_args=winner.strategy.get("udp_args", []),
+            raw_args=[],
+            speed_mbps=winner.result.googlevideo_speed_mbps,
+            mode="catalog",
+            top_strategies=top_entries,
+        )
+        yt_configured = True
+    else:
+        console.print("[yellow]Одиночная стратегия не прошла полный тест — пробую оркестратор circular...[/yellow]")
+        raw_args, circ_res = test_circular_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, console)
+        if circ_res.success:
+            save_youtube_strategy_state(
+                state,
+                strategy_id="circular",
+                strategy_name="Circular Orchestrator (5 стратегий)",
+                tcp_args=[],
+                udp_args=[],
+                raw_args=raw_args,
+                speed_mbps=circ_res.googlevideo_speed_mbps,
+                mode="circular",
+                top_strategies=[],
+            )
+            yt_configured = True
+        elif winner and winner.result.youtube_ok:
+            console.print(
+                "[yellow][!] Полный тест видеопотока не прошёл, сохраняю частично рабочую стратегию "
+                "(открывает youtube.com).[/yellow]"
+            )
+            save_youtube_strategy_state(
+                state,
+                strategy_id=winner.strategy.get("id", "catalog"),
+                strategy_name=winner.strategy.get("name", "catalog"),
+                tcp_args=winner.strategy.get("tcp_args", []),
+                udp_args=winner.strategy.get("udp_args", []),
+                raw_args=[],
+                mode="catalog",
+                top_strategies=[],
+            )
+            yt_configured = True
+
+    if yt_configured:
+        st = load_state()
+        cur_mods = get_active_modules(st)
+        if "youtube" not in cur_mods:
+            cur_mods.append("youtube")
+            st["enabled_modules"] = cur_mods
+            save_state(st)
+        if "warp" in cur_mods and WARP_CONFIG_FILE.exists():
+            write_singbox_config(st, cur_mods)
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(bundle, cur_mods)
+        return "ok", bundle
+
+    console.print(Panel(
+        "[bold yellow]Не удалось автоматически подобрать рабочую стратегию для YouTube.[/bold yellow]\n"
+        "Ни одна стратегия из каталога и оркестратор circular не прошли проверку.\n"
+        "Попробуйте глубокий анализ [bold]blockcheck2[/bold] в «Настройки → Другое».",
+        title="[dim]YOUTUBE[/dim]",
+        border_style="yellow",
+    ))
+
+    if allow_skip:
+        yt_choice = select_menu(
+            title="Как поступить с модулем YouTube?",
+            options=[
+                ("skip_yt", "Продолжить без YouTube (настроить остальные выбранные модули)"),
+                ("home", "Отменить"),
+            ],
+            default_index=0,
+            console=console,
+            allow_esc=True,
+            esc_value="home",
+            box_title="YOUTUBE",
+        )
+        if yt_choice == "skip_yt":
+            return "skipped", bundle
+        return "home", bundle
+
+    return "failed", bundle
+
+
+def setup_telegram_module(
+        regenerate_secret: bool = False,
+        run_preflight: bool = True,
+        start_after: bool = False,
+        offer_link: bool = False,
+) -> bool:
+    """Install or fully reinstall (new secret) the Telegram proxy module."""
+    if run_preflight:
+        prepare_module_binaries(["telegram"], force=regenerate_secret)
+
+    if regenerate_secret:
+        stop_telegram_only()
+        st = load_state()
+        st["tg_secret"] = ""
+        st["tg_cf_domains"] = []
+        st["tg_use_cf_priority"] = False
+        save_state(st)
+        console.print("[cyan][*] Сгенерирован сброс настроек Telegram — будет создан новый ключ прокси.[/cyan]")
+
+    console.print("\n[bold cyan]=== Настройка модуля: Telegram (tg-ws-proxy-rs) ===[/bold cyan]")
+    state = load_state()
+    cur_mods = get_active_modules(state)
+    if "warp" in cur_mods:
+        console.print(
+            "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), а UDP-звонки автоматически пойдут через WARP!")
+        console.print(
+            "[dim]Совет в Telegram: Настройки → Конфиденциальность → Звонки → Peer-to-Peer → «Никогда».[/dim]")
+    else:
+        console.print(
+            "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. Без WARP звонки не работают.[/dim]")
+
+    tg_ok, tg_msg = configure_telegram_module(console)
+    console.print(f"[{'green' if tg_ok else 'yellow'}]{tg_msg}[/{'green' if tg_ok else 'yellow'}]")
+    if not tg_ok:
+        return False
+
+    st = load_state()
+    cur_mods = get_active_modules(st)
+    if "telegram" not in cur_mods:
+        cur_mods.append("telegram")
+        st["enabled_modules"] = cur_mods
+        save_state(st)
+    if "warp" in cur_mods and WARP_CONFIG_FILE.exists():
+        write_singbox_config(st, cur_mods)
+    if is_autostart_installed():
+        update_autostart_scripts_if_installed(discover_bundle_paths(), cur_mods)
+
+    if start_after:
+        run_ok, run_msg = ensure_tg_proxy_running(st)
+        console.print(f"[{'green' if run_ok else 'red'}]{run_msg}[/{'green' if run_ok else 'red'}]")
+        if run_ok and offer_link:
+            link = get_tg_proxy_link(int(st.get("tg_port") or 1443), str(st.get("tg_secret") or ""))
+            offer_open_tg_link(link, console, delay_sec=0.0)
+        return run_ok
+    return True
+
+
+def setup_warp_module(
+        bundle: BundlePaths | None = None,
+        is_reinstall: bool = False,
+        run_preflight: bool = True,
+) -> bool:
+    """Install or fully reinstall (delete warp_config.json + re-register, keep domains_warp.txt) WARP."""
+    if run_preflight:
+        stop_warp_only(clear_fakeip_db=True)
+        if not ensure_no_vpn_conflicts():
+            return False
+        if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
+            return False
+        if not ensure_dns_ready():
+            return False
+        bundle = prepare_module_binaries(["warp"], force=is_reinstall)
+    elif bundle is None:
+        bundle = discover_bundle_paths()
+
+    if is_reinstall:
+        stop_warp_only(clear_fakeip_db=True)
+        try:
+            WARP_CONFIG_FILE.unlink(missing_ok=True)
+            console.print("[cyan][*] Старый warp_config.json удалён (domains_warp.txt сохранён).[/cyan]")
+        except OSError as exc:
+            logger.warning("Failed to remove warp_config.json during reinstall: %s", exc)
+        st = load_state()
+        st["warp_top_snis"] = []
+        st["warp_speed_mbps"] = 0.0
+        save_state(st)
+
+    console.print("\n[bold cyan]=== Настройка модуля: Cloudflare WARP (usque + sing-box TUN) ===[/bold cyan]")
+    if not ensure_warp_registered(bundle, console):
+        return False
+
+    best_warp = pick_best_warp_profile(console)
+    if not best_warp:
+        console.print("[red]Не удалось подобрать рабочий SNI для WARP.[/red]")
+        return False
+
+    state = load_state()
+    geosites = list(state.get("warp_geosites") or ["russia_inside"])
+    if not geosites:
+        geosites = ["russia_inside"]
+    state["warp_geosites"] = geosites
+
+    cur_mods = get_active_modules(state)
+    if "warp" not in cur_mods:
+        cur_mods.append("warp")
+        state["enabled_modules"] = cur_mods
+    save_state(state)
+
+    console.print(
+        f"[cyan]В WARP направляются списки ({', '.join(geosites)}) и ваш файл:[/cyan]\n"
+        f"  [bold]{RUNTIME_DOMAINS_WARP}[/bold]\n"
+        f"[dim](Расширенные geosite-списки можно изменить в разделе «Настройки → Другое».)[/dim]"
+    )
+    if "telegram" not in cur_mods:
+        console.print(
+            "[cyan]Модуль Telegram не выбран — весь трафик Telegram (чаты, медиа и звонки) автоматически направлен через WARP без настройки прокси![/cyan]")
+
+    _, rs_warnings = download_selected_rulesets(geosites, console=console)
+    for w in rs_warnings:
+        console.print(f"  [yellow]! {w}[/yellow]")
+
+    cfg_path = write_singbox_config(state, cur_mods)
+    sb_ok, sb_msg = validate_singbox_config(cfg_path)
+    if sb_ok:
+        console.print("[green][OK] Конфигурация sing-box TUN проверена успешно![/green]")
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(bundle or discover_bundle_paths(), cur_mods)
+        return True
+
+    console.print(f"[red]Ошибка конфигурации sing-box: {sb_msg}[/red]")
+    return False
+
+
+def setup_geo_module(run_preflight: bool = True) -> bool:
+    """Install or fully reinstall Geoblock (keeps domains_geo.txt); ensures WARP is installed first."""
+    state = load_state()
+    modules = get_active_modules(state)
+
+    if not WARP_CONFIG_FILE.exists():
+        console.print(
+            "[cyan][i] Модуль «Геоблок» работает в паре с WARP (единый sing-box TUN) — сначала настроим WARP.[/cyan]"
+        )
+        if not setup_warp_module(bundle=discover_bundle_paths(), is_reinstall=False, run_preflight=run_preflight):
+            return False
+        state = load_state()
+        modules = get_active_modules(state)
+
+    for req in ("warp", "geo"):
+        if req not in modules:
+            modules.append(req)
+    state["enabled_modules"] = modules
+    save_state(state)
+
+    console.print("\n[bold cyan]=== Настройка модуля: Геоблок / Своя подписка ===[/bold cyan]")
+    console.print(f"[dim]Ручной список доменов (сохраняется): {RUNTIME_DOMAINS_GEO}[/dim]")
+    geo_ok = run_geo_setup_flow(modules, ask_sources=True)
+    if geo_ok and is_autostart_installed():
+        update_autostart_scripts_if_installed(discover_bundle_paths(), get_active_modules(load_state()))
+    return geo_ok
 
 
 def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
@@ -144,7 +439,7 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
     if autostart_active:
         warp_tip = (
             "\n\n[yellow]Совет по работе со сторонними VPN:[/yellow] перед включением Happ/другого VPN\n"
-            "можно остановить WARP в «Управлении сервисами» Главного меню,\n"
+            "можно остановить WARP в разделе «Управление сервисами»,\n"
             "а после отключения VPN — там же снова включить WARP."
             if "warp" in modules
             else ""
@@ -175,12 +470,11 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
         choice = select_menu(
             title="Что делаем дальше?",
             options=[
+                ("home", "Перейти в Главное меню"),
                 ("exit", exit_label),
                 ("open_channel", f"Открыть Telegram-канал {CHANNEL_HANDLE} (новости и обновления)"),
-                ("home", "Вернуться в стартовое меню"),
-                ("settings", "Открыть Настройки"),
             ],
-            default_index=0,
+            default_index=1 if autostart_active else 0,
             console=console,
             allow_esc=True,
             esc_value="home",
@@ -192,13 +486,17 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
         return choice
 
 
-def run_automatic_wizard() -> str:
+def run_first_run_wizard() -> str:
+    """First-launch flow: straight to module selection without extra settings menus."""
     console.print("\n" + "=" * 68)
-    console.print("[bold cyan]БЫСТРАЯ НАСТРОЙКА KALITKA (ПОШАГОВО)[/bold cyan]")
+    console.print("[bold cyan]ПЕРВЫЙ ЗАПУСК KALITKA — ВЫБОР МОДУЛЕЙ[/bold cyan]")
     console.print("=" * 68)
 
     state = load_state()
     modules = select_modules_menu(get_active_modules(state))
+    if not modules:
+        return "exit"
+
     if "geo" in modules and "warp" not in modules:
         modules.append("warp")
     state["enabled_modules"] = modules
@@ -228,164 +526,36 @@ def run_automatic_wizard() -> str:
 
     # 1. YouTube (Zapret 2)
     if "youtube" in modules:
-        if bundle is None:
-            console.print("[red]Не удалось загрузить zapret-win-bundle для YouTube.[/red]")
+        yt_status, bundle = setup_youtube_module(
+            bundle=bundle,
+            is_reinstall=False,
+            run_preflight=False,
+            allow_skip=len(modules) > 1,
+        )
+        if yt_status == "skipped":
+            modules = [m for m in modules if m != "youtube"]
+            st = load_state()
+            st["enabled_modules"] = modules
+            save_state(st)
+            console.print("[yellow]Модуль YouTube пропущен в этой настройке.[/yellow]")
+        elif yt_status != "ok":
             return "home"
-        console.print("\n[bold cyan]=== Настройка модуля: YouTube (Zapret 2) ===[/bold cyan]")
-        top_benchmarks = pick_top_strategies(bundle, RUNTIME_DOMAINS_YOUTUBE, RUNTIME_STRATEGIES_FILE, console, top_n=3)
-        winner = top_benchmarks[0] if top_benchmarks else None
-        state = load_state()
-        yt_configured = False
-        if winner and winner.result.success:
-            top_entries = [
-                serialize_youtube_strategy_entry(
-                    strategy_id=item.strategy.get("id", "catalog"),
-                    strategy_name=item.strategy.get("name", "catalog"),
-                    tcp_args=item.strategy.get("tcp_args", []),
-                    udp_args=item.strategy.get("udp_args", []),
-                    raw_args=[],
-                    speed_mbps=item.result.googlevideo_speed_mbps,
-                )
-                for item in top_benchmarks
-            ]
-            save_youtube_strategy_state(
-                state,
-                strategy_id=winner.strategy.get("id", "catalog"),
-                strategy_name=winner.strategy.get("name", "catalog"),
-                tcp_args=winner.strategy.get("tcp_args", []),
-                udp_args=winner.strategy.get("udp_args", []),
-                raw_args=[],
-                speed_mbps=winner.result.googlevideo_speed_mbps,
-                mode="catalog",
-                top_strategies=top_entries,
-            )
-            yt_configured = True
-        else:
-            console.print("[yellow]Одиночная стратегия не прошла полный тест — пробую оркестратор circular...[/yellow]")
-            raw_args, circ_res = test_circular_strategy(bundle, RUNTIME_DOMAINS_YOUTUBE, console)
-            if circ_res.success:
-                save_youtube_strategy_state(
-                    state,
-                    strategy_id="circular",
-                    strategy_name="Circular Orchestrator (5 стратегий)",
-                    tcp_args=[],
-                    udp_args=[],
-                    raw_args=raw_args,
-                    speed_mbps=circ_res.googlevideo_speed_mbps,
-                    mode="circular",
-                    top_strategies=[],
-                )
-                yt_configured = True
-            elif winner and winner.result.youtube_ok:
-                console.print(
-                    "[yellow][!] Полный тест видеопотока не прошёл, сохраняю частично рабочую стратегию "
-                    "(открывает youtube.com).[/yellow]"
-                )
-                save_youtube_strategy_state(
-                    state,
-                    strategy_id=winner.strategy.get("id", "catalog"),
-                    strategy_name=winner.strategy.get("name", "catalog"),
-                    tcp_args=winner.strategy.get("tcp_args", []),
-                    udp_args=winner.strategy.get("udp_args", []),
-                    raw_args=[],
-                    mode="catalog",
-                    top_strategies=[],
-                )
-                yt_configured = True
 
-        if not yt_configured:
-            console.print(Panel(
-                "[bold yellow]Не удалось автоматически подобрать рабочую стратегию для YouTube.[/bold yellow]\n"
-                "Ни одна стратегия из каталога и оркестратор circular не прошли проверку.\n"
-                "Попробуйте глубокий анализ [bold]blockcheck2[/bold] в «Настройках → Подобрать стратегию YouTube».",
-                title="[dim]YOUTUBE[/dim]",
-                border_style="yellow",
-            ))
-            yt_opts: list[tuple[str, str]] = []
-            if len(modules) > 1:
-                yt_opts.append(("skip_yt", "Продолжить без YouTube (настроить остальные выбранные модули)"))
-            yt_opts.extend([
-                ("settings", "Перейти в Настройки (запустить blockcheck2)"),
-                ("home", "Вернуться в стартовое меню"),
-            ])
-            yt_choice = select_menu(
-                title="Как поступить с модулем YouTube?",
-                options=yt_opts,
-                default_index=0,
-                console=console,
-                allow_esc=True,
-                esc_value="home",
-                box_title="МЕНЮ",
-            )
-            if yt_choice == "skip_yt":
-                modules = [m for m in modules if m != "youtube"]
-                state = load_state()
-                state["enabled_modules"] = modules
-                save_state(state)
-                console.print("[yellow]Модуль YouTube пропущен в этой настройке.[/yellow]")
-            else:
-                return yt_choice
-
-    # 2. Discord (временно отключён)
-    # if "discord" in modules: ...
-
-    # 3. Telegram (tg-ws-proxy-rs)
+    # 2. Telegram (tg-ws-proxy-rs)
     if "telegram" in modules:
-        console.print("\n[bold cyan]=== Настройка модуля: Telegram (tg-ws-proxy-rs) ===[/bold cyan]")
-        if "warp" in modules:
-            console.print(
-                "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), а UDP-звонки автоматически пойдут через WARP!")
-            console.print(
-                "[dim]Совет в Telegram: Настройки → Конфиденциальность → Звонки → Peer-to-Peer → «Никогда».[/dim]")
-        else:
-            console.print(
-                "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. Без WARP звонки не работают.[/dim]")
-        tg_ok, tg_msg = configure_telegram_module(console)
-        console.print(f"[{'green' if tg_ok else 'yellow'}]{tg_msg}[/{'green' if tg_ok else 'yellow'}]")
+        setup_telegram_module(regenerate_secret=False, run_preflight=False, start_after=False, offer_link=False)
 
-    # 4. Cloudflare WARP (usque + sing-box)
+    # 3. Cloudflare WARP (usque + sing-box)
     if "warp" in modules:
-        console.print("\n[bold cyan]=== Настройка модуля: Cloudflare WARP (usque + sing-box TUN) ===[/bold cyan]")
-        if ensure_warp_registered(bundle, console):
-            best_warp = pick_best_warp_profile(console)
-            if not best_warp:
-                console.print("[red]Не удалось подобрать рабочий SNI для WARP.[/red]")
-            state = load_state()
-            geosites = ["russia_inside"]
-            state["warp_geosites"] = geosites
-            save_state(state)
+        setup_warp_module(bundle=bundle, is_reinstall=False, run_preflight=False)
 
-            console.print(
-                f"[cyan]В WARP направляются общий список заблокированных в РФ (russia_inside) и ваш файл:[/cyan]\n"
-                f"  [bold]{RUNTIME_DOMAINS_WARP}[/bold]\n"
-                f"[dim](Расширенные geosite-списки можно изменить в разделе «Настройки» -> «Cloudflare WARP»).[/dim]"
-            )
-            if "telegram" not in modules:
-                console.print(
-                    "[cyan]Модуль Telegram не выбран — весь трафик Telegram (чаты, медиа и звонки) автоматически направлен через WARP без настройки прокси![/cyan]")
-
-            _, rs_warnings = download_selected_rulesets(geosites, console=console)
-            for w in rs_warnings:
-                console.print(f"  [yellow]! {w}[/yellow]")
-
-            cfg_path = write_singbox_config(state, modules)
-            sb_ok, sb_msg = validate_singbox_config(cfg_path)
-            if sb_ok:
-                console.print("[green][OK] Конфигурация sing-box TUN проверена успешно![/green]")
-            else:
-                console.print(f"[red]Ошибка конфигурации sing-box: {sb_msg}[/red]")
-
-    # 5. Geoblock / Own Subscription (VLESS etc. paired with WARP)
+    # 4. Geoblock / Own Subscription (VLESS etc. paired with WARP)
     if "geo" in modules:
-        console.print("\n[bold cyan]=== Настройка модуля: Геоблок / Своя подписка ===[/bold cyan]")
-        console.print(f"[dim]Ручной список доменов: {RUNTIME_DOMAINS_GEO}[/dim]")
-        geo_ok = run_geo_setup_flow(modules, ask_sources=True)
-        if not geo_ok:
+        if not setup_geo_module(run_preflight=False):
             console.print(
-                "[yellow][!] Модуль Геоблок пока не настроен (можно задать подписку позже в «Настройки → Геоблок»).[/yellow]"
+                "[yellow][!] Модуль Геоблок пока не настроен (можно настроить позже в «Управление сервисами → Геоблок»).[/yellow]"
             )
 
-    # Автоматическое создание ярлыков без вопроса, ТОЛЬКО если хотя бы одного ещё нет
     console.print("\n" + "=" * 68)
     console.print(f"[bold green]Выбранные модули настроены: {', '.join(modules)}[/bold green]")
     console.print("=" * 68)
@@ -396,14 +566,13 @@ def run_automatic_wizard() -> str:
             console.print(f"  [{'green' if sc_ok else 'yellow'}]{m}[/{'green' if sc_ok else 'yellow'}]")
     else:
         logger.info("Shortcuts already exist, skipping automatic creation.")
-        console.print("  [dim]Ярлыки Kalitka уже существуют (пересоздать можно в «Настройки → Ярлыки»).[/dim]")
 
     act = select_menu(
         title="Установить автозапуск после перезагрузки?",
         options=[
             ("autostart", "Да — установить в Планировщик заданий и сразу запустить в фоне (рекомендуется)"),
             ("foreground", "Нет — запустить только сейчас в этом окне"),
-            ("settings", "Перейти в Настройки"),
+            ("home", "Перейти в Главное меню"),
         ],
         default_index=0,
         console=console,
@@ -417,7 +586,7 @@ def run_automatic_wizard() -> str:
         ok, msg = install_combine_autostart(bundle, modules)
         console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
         if ok:
-            _verify_youtube_with_singbox(bundle, modules)
+            verify_youtube_with_singbox(bundle, modules)
         if ok and "telegram" in modules:
             st = load_state()
             link = get_tg_proxy_link(int(st.get("tg_port") or 1443), str(st.get("tg_secret") or ""))
@@ -428,7 +597,8 @@ def run_automatic_wizard() -> str:
         run_foreground_combine(bundle, modules)
         return ask_after_finish(autostart_active=False, modules=modules)
 
-    if act == "settings":
-        return "settings"
-
     return "home"
+
+
+# Backward-compatibility alias
+run_automatic_wizard = run_first_run_wizard

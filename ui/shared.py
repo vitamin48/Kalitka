@@ -3,13 +3,23 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 
-from config.settings import RUNTIME_DOMAINS_WARP, load_state, save_state
+from config.settings import GEO_OUTBOUNDS_FILE, RUNTIME_DOMAINS_WARP, WARP_CONFIG_FILE, load_state, save_state
+from core.orchestrator import (
+    is_geo_running,
+    is_telegram_proxy_running,
+    is_warp_fully_up,
+    is_youtube_running,
+)
 from core.report_builder import is_telegram_running
 from core.ui_widgets import checkbox_menu, select_menu
 from core.updater import load_geosite_catalog
+
+if TYPE_CHECKING:
+    from core.orchestrator import ServicesSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +39,8 @@ MODULE_META = [
     ("geo", "Геоблок / Своя подписка (VLESS и др. для AI Studio/OpenAI/Claude; работает в паре с WARP)"),
 ]
 
+ALL_SERVICE_IDS: tuple[str, ...] = ("youtube", "telegram", "warp", "geo")
+
 SERVICE_DISPLAY_NAMES = {
     "youtube": "YouTube",
     "telegram": "Telegram",
@@ -41,6 +53,79 @@ def get_active_modules(state: dict) -> list[str]:
     """Return enabled modules with temporarily disabled ones (e.g. discord) filtered out."""
     valid_ids = {mid for mid, _ in MODULE_META}
     return [m for m in (state.get("enabled_modules") or []) if m in valid_ids]
+
+
+def is_module_installed(module_id: str, state: dict | None = None) -> bool:
+    """Return True if the module is enabled and has its required configuration on disk."""
+    st = state if state is not None else load_state()
+    if module_id not in get_active_modules(st):
+        return False
+    if module_id == "youtube":
+        return bool(st.get("selected_strategy_name"))
+    if module_id == "telegram":
+        return bool(st.get("tg_secret"))
+    if module_id == "warp":
+        return WARP_CONFIG_FILE.exists()
+    if module_id == "geo":
+        return GEO_OUTBOUNDS_FILE.exists()
+    return False
+
+
+def is_any_module_configured(state: dict | None = None, autostart_installed: bool = False) -> bool:
+    """Return True if Kalitka has completed initial setup for at least one module."""
+    st = state if state is not None else load_state()
+    modules = get_active_modules(st)
+    return bool(modules) and (
+            bool(st.get("selected_strategy_name"))
+            or bool(st.get("tg_secret"))
+            or WARP_CONFIG_FILE.exists()
+            or GEO_OUTBOUNDS_FILE.exists()
+            or bool(st.get("geo_sub_url"))
+            or bool(st.get("geo_manual_links"))
+            or autostart_installed
+    )
+
+
+def get_service_status(
+        module_id: str,
+        state: dict | None = None,
+        snap: ServicesSnapshot | None = None,
+) -> str:
+    """Return one of: 'running', 'stopped', 'not_installed'."""
+    st = state if state is not None else load_state()
+    if not is_module_installed(module_id, st):
+        return "not_installed"
+
+    if snap is not None and module_id in snap.service_states:
+        return "running" if snap.service_states[module_id] else "stopped"
+
+    if module_id == "youtube":
+        return "running" if is_youtube_running() else "stopped"
+    if module_id == "telegram":
+        return "running" if is_telegram_proxy_running() else "stopped"
+    if module_id == "warp":
+        return "running" if is_warp_fully_up() else "stopped"
+    if module_id == "geo":
+        return "running" if is_geo_running(st) else "stopped"
+    return "stopped"
+
+
+def format_service_status_markup(status: str) -> str:
+    """Return Rich-formatted status string for subtitles/panels."""
+    if status == "running":
+        return "[green]РАБОТАЕТ[/green]"
+    if status == "stopped":
+        return "[red]ОСТАНОВЛЕН[/red]"
+    return "[dim]НЕ УСТАНОВЛЕН[/dim]"
+
+
+def format_service_status_plain(status: str) -> str:
+    """Return plain-text bracketed status tag for menu option labels."""
+    if status == "running":
+        return "[РАБОТАЕТ]"
+    if status == "stopped":
+        return "[ОСТАНОВЛЕН]"
+    return "[НЕ УСТАНОВЛЕН]"
 
 
 def needs_winws2(modules: list[str]) -> bool:

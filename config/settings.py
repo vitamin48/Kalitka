@@ -118,6 +118,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "warp_top_snis": [],
     "warp_geosites": ["russia_inside"],
     # Geoblock / Own Subscription (VLESS etc. inside sing-box, paired with WARP)
+    "geo_paused": False,
     "geo_sub_url": "",
     "geo_manual_links": [],
     "geo_last_updated": 0.0,

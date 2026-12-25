@@ -139,6 +139,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
     """
     warp_socks_port = int(state.get("warp_socks_port") or 1080)
     selected_geosites = list(state.get("warp_geosites") or [])
+    geo_enabled = ("geo" in enabled_modules) and (not bool(state.get("geo_paused", False)))
 
     if "youtube" in enabled_modules and "youtube" in selected_geosites:
         selected_geosites.remove("youtube")
@@ -147,11 +148,11 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
 
     catalog_map = {str(item.get("id")): item for item in load_geosite_catalog() if item.get("id")}
     warp_domains = read_domain_list(RUNTIME_DOMAINS_WARP)
-    geo_domains = read_domain_list(RUNTIME_DOMAINS_GEO) if "geo" in enabled_modules else []
+    geo_domains = read_domain_list(RUNTIME_DOMAINS_GEO) if geo_enabled else []
     yt_domains = read_domain_list(RUNTIME_DOMAINS_YOUTUBE) if "youtube" in enabled_modules else []
     dc_domains = read_domain_list(RUNTIME_DOMAINS_DISCORD) if "discord" in enabled_modules else []
 
-    geo_data = load_geo_outbounds_data() if "geo" in enabled_modules else {"outbounds": [], "meta": []}
+    geo_data = load_geo_outbounds_data() if geo_enabled else {"outbounds": [], "meta": []}
     geo_outbounds: list[dict[str, Any]] = []
     geo_tags: list[str] = []
     reserved_tags = {"direct", "warp-out", "geo-out"}
@@ -169,7 +170,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
 
     rule_sets: list[dict] = []
     geo_rule_tags: list[str] = []
-    if "geo" in enabled_modules and geo_tags:
+    if geo_enabled and geo_tags:
         for cid, _ in GEO_RULESETS:
             srs_path = RULESETS_DIR / f"{cid}.srs"
             if srs_path.exists() and srs_path.stat().st_size > 32:
@@ -182,7 +183,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
                 })
                 geo_rule_tags.append(tag)
 
-    geo_active = bool("geo" in enabled_modules and geo_tags and (geo_domains or geo_rule_tags))
+    geo_active = bool(geo_enabled and geo_tags and (geo_domains or geo_rule_tags))
 
     active_rule_tags: list[str] = []
     dns_safe_rule_tags: list[str] = []
@@ -330,7 +331,7 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
             "store_fakeip": True,
         }
     }
-    if "geo" in enabled_modules and geo_tags:
+    if geo_enabled and geo_tags:
         clash_port = int(state.get("geo_clash_api_port") or 9090)
         clash_secret = get_or_create_clash_api_secret(state)
         experimental["clash_api"] = {

@@ -267,7 +267,12 @@ def get_services_snapshot(modules: list[str] | None = None, state: dict | None =
         if "warp" in active_modules:
             service_states["warp"] = u_alive and sb_alive and tun_up
         if "geo" in active_modules:
-            service_states["geo"] = sb_alive and tun_up and GEO_OUTBOUNDS_FILE.exists()
+            service_states["geo"] = (
+                    (not bool(st.get("geo_paused", False)))
+                    and sb_alive
+                    and tun_up
+                    and GEO_OUTBOUNDS_FILE.exists()
+            )
 
     stopped = [m for m, alive in service_states.items() if not alive]
     return ServicesSnapshot(
@@ -300,6 +305,14 @@ def is_warp_fully_up() -> bool:
     return u_alive and sb_alive and tun_up
 
 
+def is_geo_running(state: dict | None = None) -> bool:
+    st = state if state is not None else load_state()
+    if bool(st.get("geo_paused", False)) or not GEO_OUTBOUNDS_FILE.exists():
+        return False
+    _, sb_alive, tun_up = is_warp_running()
+    return sb_alive and tun_up
+
+
 def stop_youtube_only() -> list[str]:
     logger.info("Stopping YouTube (winws2.exe)...")
     stopped = _stop_targets(("winws2.exe",))
@@ -314,12 +327,12 @@ def start_youtube_only(bundle: BundlePaths | None = None) -> tuple[bool, str]:
 
     bundle = bundle or discover_bundle_paths()
     if bundle is None:
-        return False, "Движок winws2.exe не найден. Запустите «Быструю настройку» или обновите движки."
+        return False, "Движок winws2.exe не найден. Переустановите YouTube или обновите компоненты."
 
     state = load_state()
     raw_args = build_combined_winws2_raw_args(state, ["youtube"])
     if not raw_args:
-        return False, "Стратегия для YouTube ещё не подобрана. Запустите «Быструю настройку»."
+        return False, "Стратегия для YouTube ещё не подобрана. Выполните установку/переустановку YouTube."
 
     winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -347,7 +360,7 @@ def stop_telegram_only() -> list[str]:
 
 def start_telegram_only() -> tuple[bool, str]:
     if not TG_PROXY_EXE.exists():
-        return False, "tg-ws-proxy.exe не найден. Запустите «Быструю настройку» или обновите движки."
+        return False, "tg-ws-proxy.exe не найден. Переустановите Telegram или обновите компоненты."
     state = load_state()
     return ensure_tg_proxy_running(state)
 
@@ -434,9 +447,9 @@ def restart_singbox_only(enabled_modules: list[str] | None = None) -> tuple[bool
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
     """Start ONLY usque.exe -> sing-box.exe in detached background and verify both stay alive."""
     if not USQUE_EXE.exists():
-        return False, "usque.exe не найден. Запустите «Быструю настройку» или обновите движки."
+        return False, "usque.exe не найден. Переустановите WARP или обновите компоненты."
     if not SINGBOX_EXE.exists():
-        return False, "sing-box.exe не найден. Запустите «Быструю настройку» или обновите движки."
+        return False, "sing-box.exe не найден. Переустановите WARP или обновите компоненты."
     if not WARP_CONFIG_FILE.exists():
         return False, "Не найден warp_config.json. Сначала выполните настройку WARP."
 
@@ -501,6 +514,94 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
 def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
     stop_warp_only(clear_fakeip_db=True)
     return start_warp_only(enabled_modules)
+
+
+def stop_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Pause ONLY Geoblock routes inside sing-box while keeping WARP running."""
+    state = load_state()
+    state["geo_paused"] = True
+    save_state(state)
+
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
+    if "warp" not in modules:
+        modules.append("warp")
+
+    if is_autostart_installed():
+        update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
+
+    _, sb_alive, _ = is_warp_running()
+    if sb_alive:
+        ok, msg = restart_singbox_only(modules)
+        if ok:
+            return True, "Геоблок остановлен (маршруты geo отключены, WARP продолжает работать)."
+        return False, f"Геоблок поставлен на паузу, но перезапуск sing-box не удался: {msg}"
+
+    return True, "Геоблок остановлен (маршруты geo будут отключены при следующем запуске WARP)."
+
+
+def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Enable Geoblock routes; automatically starts WARP too if it is currently stopped."""
+    if not GEO_OUTBOUNDS_FILE.exists():
+        return False, "Узлы Геоблока ещё не отобраны. Выполните установку или «Переустановить»."
+    if not WARP_CONFIG_FILE.exists():
+        return False, "WARP ещё не установлен. Сначала установите WARP."
+
+    state = load_state()
+    state["geo_paused"] = False
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
+    for req in ("warp", "geo"):
+        if req not in modules:
+            modules.append(req)
+    state["enabled_modules"] = modules
+    save_state(state)
+
+    if is_warp_fully_up():
+        ok, msg = restart_singbox_only(modules)
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
+        if ok:
+            return True, "Геоблок включён (sing-box перезапущен с маршрутами geo-out)."
+        return False, msg
+
+    ok, msg = start_warp_only(modules)
+    if is_autostart_installed():
+        update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
+    if ok:
+        return True, f"WARP и Геоблок запущены. {msg}"
+    return False, msg
+
+
+def restart_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Reload Geoblock routes via sing-box (keeps usque and FakeIP if WARP is already running)."""
+    if not GEO_OUTBOUNDS_FILE.exists():
+        return False, "Узлы Геоблока ещё не отобраны. Выполните установку или «Переустановить»."
+    if not WARP_CONFIG_FILE.exists():
+        return False, "WARP ещё не установлен. Сначала установите WARP."
+
+    state = load_state()
+    state["geo_paused"] = False
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
+    for req in ("warp", "geo"):
+        if req not in modules:
+            modules.append(req)
+    state["enabled_modules"] = modules
+    save_state(state)
+
+    u_alive, _, _ = is_warp_running()
+    if u_alive:
+        ok, msg = restart_singbox_only(modules)
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
+        if ok:
+            return True, "Геоблок перезапущен (маршруты geo-out обновлены, FakeIP сохранён)."
+        return False, msg
+
+    ok, msg = start_warp_only(modules)
+    if is_autostart_installed():
+        update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
+    if ok:
+        return True, f"WARP и Геоблок запущены. {msg}"
+    return False, msg
 
 
 def _is_task_installed(task_name: str) -> bool:
