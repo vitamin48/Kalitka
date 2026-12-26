@@ -24,7 +24,7 @@ from core.security_check import (
     get_security_status,
     open_smart_app_control_settings,
 )
-from core.ui_widgets import confirm_menu, pause_enter
+from core.ui_widgets import confirm_menu, select_menu
 from core.updater import (
     BundlePaths,
     check_and_update_bundle,
@@ -44,58 +44,93 @@ logger = logging.getLogger(__name__)
 
 
 def ensure_no_vpn_conflicts() -> bool:
-    """Used before initial strategy picking: warns about ANY running VPN process (even in tray)."""
-    report = check_competitors(own_winws2_running=False)
-    if not report.vpn_processes:
-        return True
+    """
+    Check for an active full-tunnel VPN (routing internet traffic) before strategy/SNI picking.
+    Idle VPN tray clients and split-tunnel local VPNs (e.g. OpenVPN/WireGuard between PCs) are ignored.
+    """
+    while True:
+        tuns = get_active_foreign_tun_adapters(only_default_route=True)
+        if not tuns:
+            return True
 
-    vpn_list = ", ".join(f"{name} (PID {pid})" for pid, name in report.vpn_processes)
-    console.print(f"\n[bold red][!] Обнаружены запущенные VPN-процессы: {vpn_list}[/bold red]")
-    console.print(
-        "[yellow]Перед первым подбором стратегий закройте эти VPN-приложения/службы (иначе тест будет ложным).[/yellow]")
-    console.print(
-        "[yellow]Если они останутся запущены, скрипт закроет/остановит их автоматически (сами программы НЕ удаляются).[/yellow]")
-    pause_enter(console, "Закройте VPN и нажмите Enter для проверки...")
+        report = check_competitors(own_winws2_running=False)
+        tun_list = ", ".join(f"{name} ({desc})" for name, desc in tuns)
+        console.print(f"\n[bold red][!] Обнаружен сторонний VPN с выходом в интернет: {tun_list}[/bold red]")
+        if report.vpn_processes:
+            vpn_list = ", ".join(f"{name} (PID {pid})" for pid, name in report.vpn_processes)
+            console.print(f"[dim]Активные VPN-процессы: {vpn_list}[/dim]")
+        console.print(
+            "[yellow]Если оставить его включённым, подбор стратегий и SNI пойдёт через VPN и даст неверный результат.[/yellow]"
+        )
 
-    recheck = check_competitors(own_winws2_running=False)
-    if not recheck.vpn_processes:
-        console.print("[green][OK] Конфликтующие VPN-процессы закрыты.[/green]")
-        return True
+        opts: list[tuple[str, str]] = [
+            ("recheck", "Проверить снова (я отключил VPN)"),
+        ]
+        if report.vpn_processes:
+            opts.append(("kill", "Остановить найденные VPN-процессы автоматически (программы не удаляются)"))
+        opts.extend([
+            ("continue", "Продолжить всё равно (на свой страх и риск)"),
+            ("cancel", "Отмена"),
+        ])
 
-    remaining = ", ".join(f"{name} (PID {pid})" for pid, name in recheck.vpn_processes)
-    console.print(f"[yellow][*] Остались запущены: {remaining}. Останавливаю автоматически...[/yellow]")
-    for act in stop_vpn_conflicts(recheck):
-        console.print(f"  [cyan]• {act}[/cyan]")
-    time.sleep(0.8)
+        choice = select_menu(
+            title="Обнаружен активный VPN. Как поступить?",
+            options=opts,
+            default_index=0,
+            console=console,
+            allow_esc=True,
+            esc_value="cancel",
+            box_title="ПРОВЕРКА VPN",
+        )
 
-    final_check = check_competitors(own_winws2_running=False)
-    if not final_check.vpn_processes:
-        console.print("[green][OK] Все конфликтующие VPN-процессы остановлены.[/green]")
-        return True
-
-    left = ", ".join(f"{name} (PID {pid})" for pid, name in final_check.vpn_processes)
-    console.print(f"[red][!] Не удалось остановить: {left}. Закройте их вручную и повторите шаг.[/red]")
-    return False
+        if choice == "cancel":
+            return False
+        if choice == "continue":
+            logger.warning("User chose to continue strategy picking despite active full-tunnel VPN: %s", tun_list)
+            return True
+        if choice == "kill":
+            for act in stop_vpn_conflicts(report):
+                console.print(f"  [cyan]• {act}[/cyan]")
+            time.sleep(0.8)
+            continue
 
 
 def ensure_no_active_foreign_tun() -> bool:
-    """Ignores disconnected VPN in tray; checks ONLY if a foreign TUN adapter is currently UP."""
-    tuns = get_active_foreign_tun_adapters()
-    if not tuns:
-        return True
+    """
+    Check ONLY for foreign VPN/TUN adapters that actually route internet traffic (default route).
+    Split-tunnel local OpenVPN/WireGuard (no default internet route) and disconnected tray clients are allowed.
+    """
+    while True:
+        tuns = get_active_foreign_tun_adapters(only_default_route=True)
+        if not tuns:
+            return True
 
-    tun_list = ", ".join(f"{name} ({desc})" for name, desc in tuns)
-    console.print(f"\n[bold yellow][!] Сейчас активен сторонний VPN-адаптер: {tun_list}[/bold yellow]")
-    console.print(
-        "[yellow]Нажмите «Отключить» в вашем VPN-клиенте (закрывать программу из трея не обязательно).[/yellow]")
-    pause_enter(console, "Нажмите Enter после отключения VPN...")
+        tun_list = ", ".join(f"{name} ({desc})" for name, desc in tuns)
+        console.print(
+            f"\n[bold yellow][!] Обнаружен активный VPN-адаптер с маршрутом в интернет: {tun_list}[/bold yellow]")
+        console.print(
+            "[yellow]Одновременная работа с нашим туннелем может вызвать конфликт маршрутов Windows.[/yellow]"
+        )
 
-    if not get_active_foreign_tun_adapters():
-        console.print("[green][OK] Сторонний VPN отключён.[/green]")
-        return True
+        choice = select_menu(
+            title="Как поступить?",
+            options=[
+                ("recheck", "Проверить снова (я отключил VPN)"),
+                ("continue", "Продолжить всё равно (на свой страх и риск)"),
+                ("cancel", "Отмена"),
+            ],
+            default_index=0,
+            console=console,
+            allow_esc=True,
+            esc_value="cancel",
+            box_title="ПРОВЕРКА VPN",
+        )
 
-    console.print("[red][!] Сторонний VPN-адаптер всё ещё активен — запуск отменён во избежание конфликта.[/red]")
-    return False
+        if choice == "cancel":
+            return False
+        if choice == "continue":
+            logger.warning("User chose to continue tunnel launch despite active full-tunnel VPN: %s", tun_list)
+            return True
 
 
 def ensure_no_competitors(allow_own_winws2: bool = False, interactive_kill: bool = True) -> bool:

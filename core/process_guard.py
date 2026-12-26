@@ -87,12 +87,23 @@ def _is_inside_app_dir(exe_path: str) -> bool:
         return False
 
 
-def get_active_foreign_tun_adapters(own_adapter_name: str = "kalitka-tun") -> list[tuple[str, str]]:
-    """Detect any currently UP foreign VPN/TUN network adapter (ignoring our own kalitka-tun)."""
+def get_active_foreign_tun_adapters(
+        own_adapter_name: str = "kalitka-tun",
+        only_default_route: bool = False,
+) -> list[tuple[str, str]]:
+    """
+    Detect currently UP foreign VPN/TUN network adapters (ignoring our own kalitka-tun).
+    When only_default_route=True, ignores idle or split-tunnel adapters (e.g. local OpenVPN/WireGuard
+    between two PCs) that do NOT have a default internet route (0.0.0.0/0, 0.0.0.0/1, 128.0.0.1/1, ::/0, etc.).
+    """
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
-        "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
-        "Select-Object Name,InterfaceDescription | ConvertTo-Json -Compress"
+        "$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
+        "Select-Object Name,InterfaceDescription,InterfaceIndex);"
+        "$defaultPrefixes = @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1');"
+        "$routeIfs = @(Get-NetRoute | Where-Object { $defaultPrefixes -contains $_.DestinationPrefix } | "
+        "Select-Object -ExpandProperty InterfaceIndex -Unique);"
+        "@{adapters=$adapters; routeIfs=$routeIfs} | ConvertTo-Json -Compress"
     )
     found: list[tuple[str, str]] = []
     try:
@@ -102,17 +113,33 @@ def get_active_foreign_tun_adapters(own_adapter_name: str = "kalitka-tun") -> li
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=6,
+            timeout=8,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return found
 
         parsed = json.loads(res.stdout.strip())
-        if isinstance(parsed, dict):
-            parsed = [parsed]
+        if not isinstance(parsed, dict):
+            return found
+
+        adapters = parsed.get("adapters") or []
+        if isinstance(adapters, dict):
+            adapters = [adapters]
+
+        raw_route_ifs = parsed.get("routeIfs") or []
+        if isinstance(raw_route_ifs, (int, str)):
+            raw_route_ifs = [raw_route_ifs]
+        default_route_if_indices: set[int] = set()
+        for idx_val in raw_route_ifs:
+            try:
+                default_route_if_indices.add(int(idx_val))
+            except (TypeError, ValueError):
+                pass
 
         own_low = own_adapter_name.lower()
-        for item in parsed:
+        for item in adapters:
+            if not isinstance(item, dict):
+                continue
             name = str(item.get("Name") or "").strip()
             desc = str(item.get("InterfaceDescription") or "").strip()
             if not name or name.lower() == own_low:
@@ -120,8 +147,22 @@ def get_active_foreign_tun_adapters(own_adapter_name: str = "kalitka-tun") -> li
             combined = f"{name} {desc}"
             if IGNORED_ADAPTER_REGEX.search(combined):
                 continue
-            if FOREIGN_TUN_REGEX.search(combined):
-                found.append((name, desc))
+            if not FOREIGN_TUN_REGEX.search(combined):
+                continue
+
+            if only_default_route:
+                try:
+                    if_idx = int(item.get("InterfaceIndex"))
+                except (TypeError, ValueError):
+                    if_idx = -1
+                if if_idx not in default_route_if_indices:
+                    logger.debug(
+                        "Skipping non-internet/split-tunnel VPN adapter '%s' (%s, ifIndex=%s)",
+                        name, desc, if_idx,
+                    )
+                    continue
+
+            found.append((name, desc))
     except Exception as exc:
         logger.debug("Failed to inspect active TUN adapters: %s", exc)
     return found
@@ -177,7 +218,11 @@ def _list_running_services() -> list[tuple[str, str]]:
     return found
 
 
-def check_competitors(own_winws2_running: bool = False, check_tuns: bool = False) -> CompetitorReport:
+def check_competitors(
+        own_winws2_running: bool = False,
+        check_tuns: bool = False,
+        only_default_route_tuns: bool = False,
+) -> CompetitorReport:
     """Detect competing DPI bypass processes/services, occupied WinDivert, and running VPN clients."""
     report = CompetitorReport()
 
@@ -208,7 +253,7 @@ def check_competitors(own_winws2_running: bool = False, check_tuns: bool = False
                 logger.warning("Driver %s is currently RUNNING without our process: %s", drv, state)
 
     if check_tuns:
-        report.foreign_tun_adapters = get_active_foreign_tun_adapters()
+        report.foreign_tun_adapters = get_active_foreign_tun_adapters(only_default_route=only_default_route_tuns)
 
     logger.info(
         "Competitor check: processes=%s, services=%s, windivert_busy=%s, vpn=%s, foreign_tuns=%s",
