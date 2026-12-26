@@ -33,6 +33,8 @@ SINGBOX_API_URL = "https://api.github.com/repos/SagerNet/sing-box/releases/lates
 
 ITDOG_GEOBLOCK_SRS_URL = "https://github.com/itdoginfo/allow-domains/releases/latest/download/geoblock.srs"
 ITDOG_GOOGLE_AI_SRS_URL = "https://github.com/itdoginfo/allow-domains/releases/latest/download/google_ai.srs"
+RU_GEOSITE_SRS_URL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ru.srs"
+RU_GEOIP_SRS_URL = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_CONFIG_DIR = PROJECT_ROOT / "config"
@@ -92,6 +94,8 @@ DEFAULT_STATE: dict[str, Any] = {
     "remote_config_base_url": "",
     # Selected combine modules: youtube, discord, telegram, warp, geo (all unchecked by default)
     "enabled_modules": [],
+    # Mutually exclusive tunnel using kalitka-tun: "" | "warp" | "geo"
+    "active_tunnel": "",
     # YouTube (Zapret2)
     "selected_strategy_id": "",
     "selected_strategy_name": "",
@@ -109,7 +113,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "tg_secret": "",
     "tg_cf_domains": [],
     "tg_use_cf_priority": False,
-    # Cloudflare WARP (usque + sing-box)
+    # Cloudflare WARP (usque + sing-box, mutually exclusive with Subscription)
     "warp_socks_port": 1080,
     "warp_sni": "avito.ru",
     "warp_http2": False,
@@ -117,8 +121,10 @@ DEFAULT_STATE: dict[str, Any] = {
     "warp_speed_mbps": 0.0,
     "warp_top_snis": [],
     "warp_geosites": ["russia_inside"],
-    # Geoblock / Own Subscription (VLESS etc. inside sing-box, paired with WARP)
-    "geo_paused": False,
+    # Subscription (standalone sing-box, mutually exclusive with WARP)
+    # geo_mode: "full" (all traffic) | "smart" (RU+unblocked direct, RKN+geoblock VPN) | "geo_only" (only geoblock)
+    "geo_mode": "smart",
+    "geo_last_checked_ai": True,
     "geo_sub_url": "",
     "geo_manual_links": [],
     "geo_last_updated": 0.0,

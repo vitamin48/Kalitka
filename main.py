@@ -11,7 +11,7 @@ from config.settings import (
     setup_logging,
     shutdown_logging,
 )
-from core.orchestrator import get_services_snapshot, is_autostart_installed
+from core.orchestrator import get_active_tunnel, get_services_snapshot, is_autostart_installed
 from core.ui_widgets import confirm_menu, select_menu
 from core.updater import sync_runtime_configs
 from ui.diagnostics import run_diagnostics_wizard, run_startup_warp_check
@@ -19,6 +19,7 @@ from ui.settings_menu import run_settings_menu
 from ui.shared import (
     ALL_SERVICE_IDS,
     CHANNEL_HANDLE,
+    GEO_MODE_SHORT,
     SERVICE_DISPLAY_NAMES,
     console,
     format_service_status_markup,
@@ -91,9 +92,13 @@ def main() -> int:
             f"{SERVICE_DISPLAY_NAMES[mid]}: {format_service_status_markup(get_service_status(mid, st, snap))}"
             for mid in ALL_SERVICE_IDS
         ]
+        geo_note = ""
+        if get_active_tunnel(st) == "geo" and snap.service_states.get("geo"):
+            gm = str(st.get("geo_mode") or "smart")
+            geo_note = f" | Режим: [cyan]{GEO_MODE_SHORT.get(gm, gm)}[/cyan]"
         subtitle = (
                 " | ".join(status_badges)
-                + f"\nАвтозапуск: {'[green]Да[/green]' if snap.autostart_installed else '[dim]Нет[/dim]'}"
+                + f"\nАвтозапуск: {'[green]Да[/green]' if snap.autostart_installed else '[dim]Нет[/dim]'}{geo_note}"
         )
 
         mode = select_menu(

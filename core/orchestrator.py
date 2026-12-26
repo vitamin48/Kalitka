@@ -94,6 +94,24 @@ def is_any_combine_running() -> bool:
     return any(pids for pids in st.values())
 
 
+def get_active_tunnel(state: dict | None = None) -> str:
+    """Return the active mutually-exclusive tunnel module: 'warp', 'geo', or ''."""
+    st = state if state is not None else load_state()
+    modules = list(st.get("enabled_modules") or [])
+    saved = str(st.get("active_tunnel") or "")
+    if saved == "geo" and "geo" in modules and GEO_OUTBOUNDS_FILE.exists():
+        return "geo"
+    if saved == "warp" and "warp" in modules and WARP_CONFIG_FILE.exists():
+        return "warp"
+    if "geo" in modules and GEO_OUTBOUNDS_FILE.exists() and "warp" not in modules:
+        return "geo"
+    if "warp" in modules and WARP_CONFIG_FILE.exists():
+        return "warp"
+    if "geo" in modules and GEO_OUTBOUNDS_FILE.exists():
+        return "geo"
+    return ""
+
+
 def is_adapter_present(adapter_name: str = "kalitka-tun") -> bool:
     escaped = adapter_name.replace("'", "''")
     try:
@@ -258,21 +276,21 @@ def get_services_snapshot(modules: list[str] | None = None, state: dict | None =
             tg_alive = check_tg_proxy_alive(port)
         service_states["telegram"] = tg_alive
 
-    tun_up = False
-    if "warp" in active_modules or "geo" in active_modules:
-        u_alive = bool(combine_status.get("usque.exe"))
-        sb_alive = bool(combine_status.get("sing-box.exe"))
-        if u_alive and sb_alive:
-            tun_up = is_adapter_up("kalitka-tun")
-        if "warp" in active_modules:
-            service_states["warp"] = u_alive and sb_alive and tun_up
-        if "geo" in active_modules:
-            service_states["geo"] = (
-                    (not bool(st.get("geo_paused", False)))
-                    and sb_alive
-                    and tun_up
-                    and GEO_OUTBOUNDS_FILE.exists()
-            )
+    u_alive = bool(combine_status.get("usque.exe"))
+    sb_alive = bool(combine_status.get("sing-box.exe"))
+    tun_up = is_adapter_up("kalitka-tun") if sb_alive else False
+    active_tunnel = get_active_tunnel(st)
+
+    if "warp" in active_modules:
+        service_states["warp"] = u_alive and sb_alive and tun_up
+    if "geo" in active_modules:
+        service_states["geo"] = (
+                (not u_alive)
+                and sb_alive
+                and tun_up
+                and active_tunnel == "geo"
+                and GEO_OUTBOUNDS_FILE.exists()
+        )
 
     stopped = [m for m, alive in service_states.items() if not alive]
     return ServicesSnapshot(
@@ -307,10 +325,10 @@ def is_warp_fully_up() -> bool:
 
 def is_geo_running(state: dict | None = None) -> bool:
     st = state if state is not None else load_state()
-    if bool(st.get("geo_paused", False)) or not GEO_OUTBOUNDS_FILE.exists():
+    if not GEO_OUTBOUNDS_FILE.exists() or get_active_tunnel(st) != "geo":
         return False
-    _, sb_alive, tun_up = is_warp_running()
-    return sb_alive and tun_up
+    u_alive, sb_alive, tun_up = is_warp_running()
+    return (not u_alive) and sb_alive and tun_up
 
 
 def stop_youtube_only() -> list[str]:
@@ -365,9 +383,7 @@ def start_telegram_only() -> tuple[bool, str]:
     return ensure_tg_proxy_running(state)
 
 
-def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
-    """Stop ONLY sing-box.exe + usque.exe, wait for Wintun removal, and flush FakeIP DNS cache."""
-    logger.info("Stopping WARP only (sing-box + usque)...")
+def _stop_tunnel_processes(clear_fakeip_db: bool = True) -> list[str]:
     stopped = _stop_targets(("sing-box.exe", "usque.exe"))
     if _wait_adapter_gone("kalitka-tun", timeout_sec=8.0):
         logger.debug("kalitka-tun removed cleanly.")
@@ -382,6 +398,19 @@ def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
     _flush_dns_cache()
     stopped.append("Кэш DNS (включая FakeIP) очищен (ipconfig /flushdns).")
     return stopped
+
+
+def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
+    """Stop sing-box.exe + usque.exe, wait for Wintun removal, and flush FakeIP DNS cache."""
+    logger.info("Stopping WARP (sing-box + usque)...")
+    return _stop_tunnel_processes(clear_fakeip_db=clear_fakeip_db)
+
+
+def stop_geo_only(clear_fakeip_db: bool = True) -> tuple[bool, str]:
+    """Stop standalone Subscription sing-box TUN cleanly."""
+    logger.info("Stopping Subscription (sing-box)...")
+    _stop_tunnel_processes(clear_fakeip_db=clear_fakeip_db)
+    return True, "Подписка остановлена (теперь можно безопасно включать сторонний VPN или WARP)."
 
 
 def _is_local_port_free(port: int) -> bool:
@@ -415,29 +444,31 @@ def _wait_local_port(port: int, timeout_sec: float = 5.0, proc: subprocess.Popen
     return False
 
 
-def restart_singbox_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+def restart_singbox_only(
+        enabled_modules: list[str] | None = None,
+        tunnel_mode: str | None = None,
+) -> tuple[bool, str]:
     """Restart ONLY sing-box.exe (keeps usque, winws2, tg-ws-proxy and singbox_cache.db intact)."""
     if not SINGBOX_EXE.exists():
         return False, "sing-box.exe не найден."
 
     state = load_state()
-    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["warp"]) if m != "discord"]
-    if "warp" not in modules:
-        modules.append("warp")
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
+    mode = tunnel_mode if tunnel_mode in ("warp", "geo") else (get_active_tunnel(state) or "warp")
 
-    cfg_path = write_singbox_config(state, modules)
+    cfg_path = write_singbox_config(state, modules, tunnel_mode=mode)
     _stop_targets(("sing-box.exe",))
     if is_adapter_present("kalitka-tun"):
         _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
-    logger.info("Reloading sing-box only: %s", sb_cmd)
+    logger.info("Reloading sing-box only (mode=%s): %s", mode, sb_cmd)
     sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
 
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
     if up:
-        logger.info("sing-box reloaded; kalitka-tun Up in %.2fs", elapsed)
+        logger.info("sing-box reloaded (%s); kalitka-tun Up in %.2fs", mode, elapsed)
         return True, f"sing-box перезапущен ({elapsed:.1f} с, FakeIP кэш сохранён)."
     if sb_proc.poll() is not None:
         return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте singbox.log."
@@ -445,7 +476,7 @@ def restart_singbox_only(enabled_modules: list[str] | None = None) -> tuple[bool
 
 
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Start ONLY usque.exe -> sing-box.exe in detached background and verify both stay alive."""
+    """Start WARP (usque -> sing-box) in detached background; stops Subscription if running."""
     if not USQUE_EXE.exists():
         return False, "usque.exe не найден. Переустановите WARP или обновите компоненты."
     if not SINGBOX_EXE.exists():
@@ -458,7 +489,7 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     if "warp" not in modules:
         modules.append("warp")
 
-    if is_warp_fully_up():
+    if is_warp_fully_up() and get_active_tunnel(state) == "warp":
         return True, "WARP (usque + sing-box TUN) уже запущен и работает."
 
     _stop_targets(("sing-box.exe", "usque.exe"))
@@ -476,9 +507,12 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
         )
         warp_port = new_port
         state["warp_socks_port"] = warp_port
-        save_state(state)
 
-    cfg_path = write_singbox_config(state, modules)
+    state["active_tunnel"] = "warp"
+    state["enabled_modules"] = modules
+    save_state(state)
+
+    cfg_path = write_singbox_config(state, modules, tunnel_mode="warp")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
 
     usque_cmd = [str(USQUE_EXE)] + build_usque_args(state, socks_port=warp_port)
@@ -503,7 +537,9 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     if up:
         if usque_proc.poll() is not None:
             return False, f"kalitka-tun поднялся, но usque.exe завершился (код {usque_proc.returncode}). Проверьте {USQUE_LOG_FILE}."
-        logger.info("kalitka-tun came Up in %.2fs (usque port %d alive)", elapsed, warp_port)
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
+        logger.info("kalitka-tun came Up in %.2fs (WARP mode, usque port %d)", elapsed, warp_port)
         return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({elapsed:.1f} с, порт {warp_port})."
 
     if sb_proc.poll() is not None:
@@ -516,92 +552,68 @@ def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, s
     return start_warp_only(enabled_modules)
 
 
-def stop_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Pause ONLY Geoblock routes inside sing-box while keeping WARP running."""
-    state = load_state()
-    state["geo_paused"] = True
-    save_state(state)
-
-    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
-    if "warp" not in modules:
-        modules.append("warp")
-
-    if is_autostart_installed():
-        update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
-
-    _, sb_alive, _ = is_warp_running()
-    if sb_alive:
-        ok, msg = restart_singbox_only(modules)
-        if ok:
-            return True, "Геоблок остановлен (маршруты geo отключены, WARP продолжает работать)."
-        return False, f"Геоблок поставлен на паузу, но перезапуск sing-box не удался: {msg}"
-
-    return True, "Геоблок остановлен (маршруты geo будут отключены при следующем запуске WARP)."
-
-
 def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Enable Geoblock routes; automatically starts WARP too if it is currently stopped."""
+    """Start standalone Subscription (sing-box only, no usque); stops WARP if running."""
+    if not SINGBOX_EXE.exists():
+        return False, "sing-box.exe не найден. Переустановите Подписку или обновите компоненты."
     if not GEO_OUTBOUNDS_FILE.exists():
-        return False, "Узлы Геоблока ещё не отобраны. Выполните установку или «Переустановить»."
-    if not WARP_CONFIG_FILE.exists():
-        return False, "WARP ещё не установлен. Сначала установите WARP."
+        return False, "Серверы Подписки ещё не отобраны. Выполните установку или «Переустановить»."
 
     state = load_state()
-    state["geo_paused"] = False
-    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
-    for req in ("warp", "geo"):
-        if req not in modules:
-            modules.append(req)
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["geo"]) if m != "discord"]
+    if "geo" not in modules:
+        modules.append("geo")
+
+    if is_geo_running(state):
+        return True, "Подписка (sing-box kalitka-tun) уже запущена и работает."
+
+    _stop_targets(("sing-box.exe", "usque.exe"))
+    if is_adapter_present("kalitka-tun"):
+        logger.info("Waiting for stale kalitka-tun adapter to be released by Wintun...")
+        _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
+    _flush_dns_cache()
+
+    state["active_tunnel"] = "geo"
     state["enabled_modules"] = modules
     save_state(state)
 
-    if is_warp_fully_up():
-        ok, msg = restart_singbox_only(modules)
+    cfg_path = write_singbox_config(state, modules, tunnel_mode="geo")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+    logger.info("Starting standalone Subscription sing-box: %s", sb_cmd)
+    sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+
+    up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
+    if up:
         if is_autostart_installed():
             update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
-        if ok:
-            return True, "Геоблок включён (sing-box перезапущен с маршрутами geo-out)."
-        return False, msg
+        logger.info("kalitka-tun came Up in %.2fs (Subscription mode)", elapsed)
+        return True, f"Подписка (sing-box kalitka-tun) успешно запущена ({elapsed:.1f} с)."
 
-    ok, msg = start_warp_only(modules)
-    if is_autostart_installed():
-        update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
-    if ok:
-        return True, f"WARP и Геоблок запущены. {msg}"
-    return False, msg
+    if sb_proc.poll() is not None:
+        return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
+    return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log."
 
 
 def restart_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Reload Geoblock routes via sing-box (keeps usque and FakeIP if WARP is already running)."""
+    """Reload Subscription routes via sing-box (keeps FakeIP cache if already running in geo mode)."""
     if not GEO_OUTBOUNDS_FILE.exists():
-        return False, "Узлы Геоблока ещё не отобраны. Выполните установку или «Переустановить»."
-    if not WARP_CONFIG_FILE.exists():
-        return False, "WARP ещё не установлен. Сначала установите WARP."
+        return False, "Серверы Подписки ещё не отобраны. Выполните установку или «Переустановить»."
 
     state = load_state()
-    state["geo_paused"] = False
-    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
-    for req in ("warp", "geo"):
-        if req not in modules:
-            modules.append(req)
-    state["enabled_modules"] = modules
-    save_state(state)
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["geo"]) if m != "discord"]
+    if "geo" not in modules:
+        modules.append("geo")
 
-    u_alive, _, _ = is_warp_running()
-    if u_alive:
-        ok, msg = restart_singbox_only(modules)
+    if is_geo_running(state):
+        ok, msg = restart_singbox_only(modules, tunnel_mode="geo")
         if is_autostart_installed():
             update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
         if ok:
-            return True, "Геоблок перезапущен (маршруты geo-out обновлены, FakeIP сохранён)."
+            return True, "Подписка перезапущена (маршруты обновлены, FakeIP кэш сохранён)."
         return False, msg
 
-    ok, msg = start_warp_only(modules)
-    if is_autostart_installed():
-        update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
-    if ok:
-        return True, f"WARP и Геоблок запущены. {msg}"
-    return False, msg
+    return start_geo_only(modules)
 
 
 def _is_task_installed(task_name: str) -> bool:
@@ -645,7 +657,7 @@ def remove_combine_autostart() -> str:
 
 def remove_geo_updater_task() -> str:
     if not is_geo_updater_installed():
-        return "Задача обновления подписки Геоблока не была установлена."
+        return "Задача обновления подписки не была установлена."
     res = subprocess.run(
         ["schtasks.exe", "/Delete", "/TN", GEO_TASK_NAME, "/F"],
         capture_output=True,
@@ -733,6 +745,7 @@ def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> l
 def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
     """Generate UTF-8 BOM bg-runner.ps1 and ASCII launch-hidden.vbs with exact ordered startup."""
     active = [m for m in enabled_modules if m != "discord"]
+    tunnel = get_active_tunnel(state)
     lines: list[str] = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$AppDir = {_ps_quote(str(APP_DIR))}',
@@ -762,7 +775,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
             'Start-Process -FilePath $tgExe -ArgumentList $tgArgStr -WindowStyle Hidden',
         ])
 
-    if "warp" in active and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_args = build_usque_args(state)
         usque_arg_str = subprocess.list2cmdline(usque_args)
         usque_cmd_line = f'/s /c ""{USQUE_EXE}" {usque_arg_str} > "{USQUE_LOG_FILE}" 2>&1"'
@@ -776,13 +789,21 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
             'Start-Sleep -Milliseconds 500',
         ])
         if SINGBOX_EXE.exists():
-            write_singbox_config(state, active)
+            write_singbox_config(state, active, tunnel_mode="warp")
             sb_arg_str = subprocess.list2cmdline(["run", "-c", str(SINGBOX_CONFIG_FILE)])
             lines.extend([
                 f'$sbExe = {_ps_quote(str(SINGBOX_EXE))}',
                 f'$sbArgStr = {_ps_quote(sb_arg_str)}',
                 'Start-Process -FilePath $sbExe -ArgumentList $sbArgStr -WindowStyle Hidden',
             ])
+    elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
+        write_singbox_config(state, active, tunnel_mode="geo")
+        sb_arg_str = subprocess.list2cmdline(["run", "-c", str(SINGBOX_CONFIG_FILE)])
+        lines.extend([
+            f'$sbExe = {_ps_quote(str(SINGBOX_EXE))}',
+            f'$sbArgStr = {_ps_quote(sb_arg_str)}',
+            'Start-Process -FilePath $sbExe -ArgumentList $sbArgStr -WindowStyle Hidden',
+        ])
 
     # UTF-8 with BOM is required so Windows PowerShell 5.1 (-File) parses Cyrillic paths cleanly
     BG_RUNNER_PS1.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8-sig")
@@ -801,8 +822,9 @@ def update_autostart_scripts_if_installed(bundle: BundlePaths | None, enabled_mo
         return False
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
-    if "warp" in active:
-        write_singbox_config(state, active)
+    tunnel = get_active_tunnel(state)
+    if tunnel in ("warp", "geo"):
+        write_singbox_config(state, active, tunnel_mode=tunnel)
     _write_autostart_scripts(bundle, state, active)
     return True
 
@@ -811,8 +833,9 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
     """Create a single elevated Task Scheduler entry running ordered hidden startup after logon."""
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
-    if "warp" in active:
-        write_singbox_config(state, active)
+    tunnel = get_active_tunnel(state)
+    if tunnel in ("warp", "geo"):
+        write_singbox_config(state, active, tunnel_mode=tunnel)
     _write_autostart_scripts(bundle, state, active)
 
     ps_register = (
@@ -838,14 +861,14 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
         logger.error("Failed to register combine autostart task: %s", err)
         return False, f"Ошибка регистрации задачи автозапуска: {err}"
 
-    if "geo" in active and "warp" in active:
+    if "geo" in active:
         install_geo_updater_task()
     elif is_geo_updater_installed():
         remove_geo_updater_task()
 
     stop_all_combine_processes()
     subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-    if "warp" in active:
+    if tunnel in ("warp", "geo"):
         _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
     else:
         time.sleep(2.0)
@@ -853,31 +876,35 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
 
 
 def start_combine_detached(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
-    """Start all selected modules detached in background without Task Scheduler."""
+    """Start all active modules detached in background (only active_tunnel for WARP/Subscription)."""
     active = [m for m in enabled_modules if m != "discord"]
+    tunnel = get_active_tunnel(load_state())
     if "youtube" in active:
         start_youtube_only(bundle)
     if "telegram" in active:
         start_telegram_only()
-    if "warp" in active:
+    if tunnel == "warp":
         start_warp_only(active)
+    elif tunnel == "geo":
+        start_geo_only(active)
 
 
 def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
-    """Flush DNS, stop stale combine processes, and cleanly restart all enabled modules in background."""
+    """Flush DNS, stop stale combine processes, and cleanly restart active modules in background."""
     active = [m for m in enabled_modules if m != "discord"]
     logger.info("Restarting combine in background for modules: %s", active)
     _flush_dns_cache()
     stop_all_combine_processes()
 
     state = load_state()
-    if "warp" in active:
-        write_singbox_config(state, active)
+    tunnel = get_active_tunnel(state)
+    if tunnel in ("warp", "geo"):
+        write_singbox_config(state, active, tunnel_mode=tunnel)
 
     if is_autostart_installed():
         _write_autostart_scripts(bundle, state, active)
         subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-        if "warp" in active:
+        if tunnel in ("warp", "geo"):
             _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
         else:
             time.sleep(2.5)
@@ -892,9 +919,10 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
 
 
 def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[str]) -> list[subprocess.Popen]:
-    """Start all selected modules attached to the current session in proper order."""
+    """Start all active modules attached to the current session (only active_tunnel for WARP/Subscription)."""
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
+    tunnel = get_active_tunnel(state)
     procs: list[subprocess.Popen] = []
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -912,16 +940,22 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
         logger.info("Starting tg-ws-proxy: %s", tg_cmd)
         procs.append(subprocess.Popen(tg_cmd, creationflags=creationflags))
 
-    if "warp" in active and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
         logger.info("Starting usque: %s", usque_cmd)
-        lf = USQUE_LOG_FILE.open("w", encoding="utf-8")
-        procs.append(subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags))
-        _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0)
-        if SINGBOX_EXE.exists():
-            cfg_path = write_singbox_config(state, active)
-            sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
-            logger.info("Starting sing-box: %s", sb_cmd)
-            procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))
+        with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
+            usque_proc = subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags)
+        procs.append(usque_proc)
+        if _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0, proc=usque_proc):
+            if SINGBOX_EXE.exists():
+                cfg_path = write_singbox_config(state, active, tunnel_mode="warp")
+                sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+                logger.info("Starting WARP sing-box: %s", sb_cmd)
+                procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))
+    elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
+        cfg_path = write_singbox_config(state, active, tunnel_mode="geo")
+        sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+        logger.info("Starting Subscription sing-box: %s", sb_cmd)
+        procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))
 
     return procs

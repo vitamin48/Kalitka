@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 
-from config.settings import APP_DIR
+from config.settings import APP_DIR, load_state
 from core.dns_helper import (
     DOH_PROVIDERS,
     detect_active_physical_adapter,
@@ -34,6 +34,8 @@ from core.updater import (
     check_and_update_usque,
     discover_bundle_paths,
     download_geo_rulesets,
+    download_ru_rulesets,
+    download_selected_rulesets,
     sync_runtime_configs,
 )
 from ui.shared import console, needs_winws2
@@ -92,7 +94,7 @@ def ensure_no_active_foreign_tun() -> bool:
         console.print("[green][OK] Сторонний VPN отключён.[/green]")
         return True
 
-    console.print("[red][!] Сторонний VPN-адаптер всё ещё активен — запуск WARP отменён во избежание конфликта.[/red]")
+    console.print("[red][!] Сторонний VPN-адаптер всё ещё активен — запуск отменён во избежание конфликта.[/red]")
     return False
 
 
@@ -224,10 +226,23 @@ def prepare_module_binaries(enabled_modules: list[str], force: bool = False) -> 
         console.print(f"  [{'green' if s_ok else 'red'}]{s_msg}[/{'green' if s_ok else 'red'}]")
 
     if "geo" in enabled_modules:
-        geo_rs, geo_warns = download_geo_rulesets(force=force, console=console)
-        if geo_rs:
-            console.print(f"  [green]Списки itdoginfo (Геоблок): {', '.join(f'{k}.srs' for k in geo_rs)}.[/green]")
-        for w in geo_warns:
-            console.print(f"  [yellow]! {w}[/yellow]")
+        state = load_state()
+        geo_mode = str(state.get("geo_mode") or "smart")
+        if geo_mode in ("smart", "geo_only"):
+            geo_rs, geo_warns = download_geo_rulesets(force=force, console=console)
+            if geo_rs:
+                console.print("  [green]Списки сервисов с геоблоком актуальны.[/green]")
+            for w in geo_warns:
+                console.print(f"  [yellow]! {w}[/yellow]")
+        if geo_mode == "smart":
+            ru_rs, ru_warns = download_ru_rulesets(force=force, console=console)
+            if ru_rs:
+                console.print("  [green]Списки российских сайтов и сетей актуальны.[/green]")
+            for w in ru_warns:
+                console.print(f"  [yellow]! {w}[/yellow]")
+            rkn_ids = list(state.get("warp_geosites") or ["russia_inside"])
+            _, rkn_warns = download_selected_rulesets(rkn_ids, force=force, console=console)
+            for w in rkn_warns:
+                console.print(f"  [yellow]! {w}[/yellow]")
 
     return bundle

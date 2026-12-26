@@ -9,6 +9,7 @@ from bench.auto_picker import pick_top_strategies
 from bench.circular import test_circular_strategy
 from bench.tester import YouTubeDeepTester
 from config.settings import (
+    GEO_OUTBOUNDS_FILE,
     RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
@@ -18,6 +19,7 @@ from config.settings import (
     save_state,
 )
 from core.orchestrator import (
+    get_active_tunnel,
     install_combine_autostart,
     is_any_combine_running,
     is_autostart_installed,
@@ -63,20 +65,25 @@ logger = logging.getLogger(__name__)
 
 def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) -> None:
     """Quick post-start YouTube check alongside kalitka-tun; auto-fallbacks across saved top-3 if needed."""
-    if "youtube" not in modules or "warp" not in modules:
+    state = load_state()
+    tunnel = get_active_tunnel(state)
+    if "youtube" not in modules or tunnel not in ("warp", "geo"):
+        return
+    if tunnel == "geo" and str(state.get("geo_mode") or "smart") == "full":
         return
 
+    tunnel_label = "WARP" if tunnel == "warp" else "Подписка"
     tester = YouTubeDeepTester()
     time.sleep(1.5)
     ok, status, ms, err = tester._check_youtube_page()
     if ok:
-        console.print(f"[green][OK] Совместная проверка YouTube + WARP (TUN): {ms:.0f} мс (HTTP {status}).[/green]")
+        console.print(
+            f"[green][OK] Совместная проверка YouTube + {tunnel_label} (TUN): {ms:.0f} мс (HTTP {status}).[/green]")
         return
 
-    console.print(f"[yellow][!] После запуска WARP TUN проверка YouTube не прошла: {err}[/yellow]")
-    logger.warning("Post-start YouTube+TUN probe failed: %s", err)
+    console.print(f"[yellow][!] После запуска {tunnel_label} TUN проверка YouTube не прошла: {err}[/yellow]")
+    logger.warning("Post-start YouTube+TUN (%s) probe failed: %s", tunnel, err)
 
-    state = load_state()
     cur_id = str(state.get("selected_strategy_id") or "")
     top3 = list(state.get("youtube_top_strategies") or [])
     alternatives = [entry for entry in top3 if str(entry.get("id") or "") != cur_id]
@@ -107,14 +114,14 @@ def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) 
         if yt_ok:
             update_autostart_scripts_if_installed(bundle, modules)
             console.print(
-                f"[bold green][OK] YouTube заработал рядом с WARP TUN на стратегии '{alt_name}' ({yt_ms:.0f} мс)![/bold green]"
+                f"[bold green][OK] YouTube заработал рядом с {tunnel_label} TUN на стратегии '{alt_name}' ({yt_ms:.0f} мс)![/bold green]"
             )
             logger.info("Auto-switched YouTube strategy alongside TUN to %s", alt_name)
             return
         console.print(f"  [dim][FAIL] {yt_err}[/dim]")
 
     console.print(
-        "[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с WARP TUN — проверьте «Диагностика, логи».[/yellow]")
+        f"[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с {tunnel_label} TUN — проверьте «Диагностика, логи».[/yellow]")
 
 
 def setup_youtube_module(
@@ -213,8 +220,9 @@ def setup_youtube_module(
             cur_mods.append("youtube")
             st["enabled_modules"] = cur_mods
             save_state(st)
-        if "warp" in cur_mods and WARP_CONFIG_FILE.exists():
-            write_singbox_config(st, cur_mods)
+        tunnel = get_active_tunnel(st)
+        if tunnel in ("warp", "geo"):
+            write_singbox_config(st, cur_mods, tunnel_mode=tunnel)
         if is_autostart_installed():
             update_autostart_scripts_if_installed(bundle, cur_mods)
         return "ok", bundle
@@ -264,19 +272,22 @@ def setup_telegram_module(
         st["tg_cf_domains"] = []
         st["tg_use_cf_priority"] = False
         save_state(st)
-        console.print("[cyan][*] Сгенерирован сброс настроек Telegram — будет создан новый ключ прокси.[/cyan]")
+        console.print("[cyan][*] Сброс настроек Telegram — будет создан новый ключ прокси.[/cyan]")
 
     console.print("\n[bold cyan]=== Настройка модуля: Telegram (tg-ws-proxy-rs) ===[/bold cyan]")
     state = load_state()
     cur_mods = get_active_modules(state)
-    if "warp" in cur_mods:
+    if "warp" in cur_mods or "geo" in cur_mods:
         console.print(
-            "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), а UDP-звонки автоматически пойдут через WARP!")
+            "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), "
+            "а звонки идут через WARP или Подписку (в режимах А/Б)!"
+        )
         console.print(
             "[dim]Совет в Telegram: Настройки → Конфиденциальность → Звонки → Peer-to-Peer → «Никогда».[/dim]")
     else:
         console.print(
-            "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. Без WARP звонки не работают.[/dim]")
+            "[dim]Важно: локальный MTProto-прокси (127.0.0.1:1443) ускоряет сообщения и медиа. "
+            "Для звонков нужен WARP или Подписка (режим А/Б).[/dim]")
 
     tg_ok, tg_msg = configure_telegram_module(console)
     console.print(f"[{'green' if tg_ok else 'yellow'}]{tg_msg}[/{'green' if tg_ok else 'yellow'}]")
@@ -289,8 +300,9 @@ def setup_telegram_module(
         cur_mods.append("telegram")
         st["enabled_modules"] = cur_mods
         save_state(st)
-    if "warp" in cur_mods and WARP_CONFIG_FILE.exists():
-        write_singbox_config(st, cur_mods)
+    tunnel = get_active_tunnel(st)
+    if tunnel in ("warp", "geo"):
+        write_singbox_config(st, cur_mods, tunnel_mode=tunnel)
     if is_autostart_installed():
         update_autostart_scripts_if_installed(discover_bundle_paths(), cur_mods)
 
@@ -308,6 +320,7 @@ def setup_warp_module(
         bundle: BundlePaths | None = None,
         is_reinstall: bool = False,
         run_preflight: bool = True,
+        set_active: bool = True,
 ) -> bool:
     """Install or fully reinstall (delete warp_config.json + re-register, keep domains_warp.txt) WARP."""
     if run_preflight:
@@ -326,7 +339,7 @@ def setup_warp_module(
         stop_warp_only(clear_fakeip_db=True)
         try:
             WARP_CONFIG_FILE.unlink(missing_ok=True)
-            console.print("[cyan][*] Старый warp_config.json удалён (domains_warp.txt сохранён).[/cyan]")
+            console.print("[cyan][*] Старый warp_config.json удалён (список сайтов сохранён).[/cyan]")
         except OSError as exc:
             logger.warning("Failed to remove warp_config.json during reinstall: %s", exc)
         st = load_state()
@@ -334,7 +347,7 @@ def setup_warp_module(
         st["warp_speed_mbps"] = 0.0
         save_state(st)
 
-    console.print("\n[bold cyan]=== Настройка модуля: Cloudflare WARP (usque + sing-box TUN) ===[/bold cyan]")
+    console.print("\n[bold cyan]=== Настройка модуля: Cloudflare WARP ===[/bold cyan]")
     if not ensure_warp_registered(bundle, console):
         return False
 
@@ -353,25 +366,27 @@ def setup_warp_module(
     if "warp" not in cur_mods:
         cur_mods.append("warp")
         state["enabled_modules"] = cur_mods
+    if set_active:
+        state["active_tunnel"] = "warp"
     save_state(state)
 
     console.print(
-        f"[cyan]В WARP направляются списки ({', '.join(geosites)}) и ваш файл:[/cyan]\n"
+        f"[cyan]В WARP направляются списки заблокированных сайтов и ваш файл:[/cyan]\n"
         f"  [bold]{RUNTIME_DOMAINS_WARP}[/bold]\n"
-        f"[dim](Расширенные geosite-списки можно изменить в разделе «Настройки → Другое».)[/dim]"
+        f"[dim](Расширенные списки можно изменить в разделе «Настройки → Другое».)[/dim]"
     )
     if "telegram" not in cur_mods:
         console.print(
-            "[cyan]Модуль Telegram не выбран — весь трафик Telegram (чаты, медиа и звонки) автоматически направлен через WARP без настройки прокси![/cyan]")
+            "[cyan]Модуль Telegram не выбран — весь трафик Telegram (чаты, медиа и звонки) направлен через WARP![/cyan]")
 
     _, rs_warnings = download_selected_rulesets(geosites, console=console)
     for w in rs_warnings:
         console.print(f"  [yellow]! {w}[/yellow]")
 
-    cfg_path = write_singbox_config(state, cur_mods)
+    cfg_path = write_singbox_config(state, cur_mods, tunnel_mode="warp")
     sb_ok, sb_msg = validate_singbox_config(cfg_path)
     if sb_ok:
-        console.print("[green][OK] Конфигурация sing-box TUN проверена успешно![/green]")
+        console.print("[green][OK] Конфигурация WARP проверена успешно![/green]")
         if is_autostart_installed():
             update_autostart_scripts_if_installed(bundle or discover_bundle_paths(), cur_mods)
         return True
@@ -380,36 +395,38 @@ def setup_warp_module(
     return False
 
 
-def setup_geo_module(run_preflight: bool = True) -> bool:
-    """Install or fully reinstall Geoblock (keeps domains_geo.txt); ensures WARP is installed first."""
+def setup_geo_module(run_preflight: bool = True, set_active: bool = True) -> bool:
+    """Install or fully reinstall standalone Subscription (independent from WARP)."""
+    if run_preflight:
+        stop_warp_only(clear_fakeip_db=True)
+        if not ensure_no_vpn_conflicts():
+            return False
+        if not ensure_dns_ready():
+            return False
+
     state = load_state()
     modules = get_active_modules(state)
+    if "geo" not in modules:
+        modules.append("geo")
+        state["enabled_modules"] = modules
+        save_state(state)
 
-    if not WARP_CONFIG_FILE.exists():
-        console.print(
-            "[cyan][i] Модуль «Геоблок» работает в паре с WARP (единый sing-box TUN) — сначала настроим WARP.[/cyan]"
-        )
-        if not setup_warp_module(bundle=discover_bundle_paths(), is_reinstall=False, run_preflight=run_preflight):
-            return False
-        state = load_state()
-        modules = get_active_modules(state)
-
-    for req in ("warp", "geo"):
-        if req not in modules:
-            modules.append(req)
-    state["enabled_modules"] = modules
-    save_state(state)
-
-    console.print("\n[bold cyan]=== Настройка модуля: Геоблок / Своя подписка ===[/bold cyan]")
-    console.print(f"[dim]Ручной список доменов (сохраняется): {RUNTIME_DOMAINS_GEO}[/dim]")
-    geo_ok = run_geo_setup_flow(modules, ask_sources=True)
-    if geo_ok and is_autostart_installed():
-        update_autostart_scripts_if_installed(discover_bundle_paths(), get_active_modules(load_state()))
+    console.print("\n[bold cyan]=== Настройка модуля: Подписка (добавить свою конфигурацию) ===[/bold cyan]")
+    console.print(f"[dim]Ручной список доменов для геоблока (сохраняется): {RUNTIME_DOMAINS_GEO}[/dim]")
+    geo_ok = run_geo_setup_flow(modules, ask_sources=True, ask_mode=True)
+    if geo_ok:
+        st = load_state()
+        if set_active:
+            st["active_tunnel"] = "geo"
+            save_state(st)
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(discover_bundle_paths(), get_active_modules(st))
     return geo_ok
 
 
 def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
-    if "warp" in enabled_modules or needs_winws2(enabled_modules):
+    tunnel = get_active_tunnel(load_state())
+    if tunnel in ("warp", "geo") or needs_winws2(enabled_modules):
         if not ensure_no_active_foreign_tun():
             return
     if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
@@ -436,26 +453,27 @@ def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str
 
 
 def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
+    tunnel = get_active_tunnel(load_state())
     if autostart_active:
-        warp_tip = (
-            "\n\n[yellow]Совет по работе со сторонними VPN:[/yellow] перед включением Happ/другого VPN\n"
-            "можно остановить WARP в разделе «Управление сервисами»,\n"
-            "а после отключения VPN — там же снова включить WARP."
-            if "warp" in modules
+        tunnel_tip = (
+            "\n\n[yellow]Совет по работе со сторонними VPN:[/yellow] перед включением стороннего VPN\n"
+            "остановите WARP или Подписку в разделе «Управление сервисами»,\n"
+            "а после отключения VPN — там же включите обратно."
+            if tunnel in ("warp", "geo")
             else ""
         )
         geo_tip = (
-            "\n[cyan]Автообновление подписки Геоблока:[/cyan] задача KalitkaGeoUpdater проверяет узлы каждые 5 мин "
+            "\n[cyan]Автообновление Подписки:[/cyan] задача KalitkaGeoUpdater проверяет серверы каждые 5 мин "
             "и обновляет топ-15 раз в час."
             if "geo" in modules
             else ""
         )
         console.print(Panel(
             f"[bold green]ВСЁ УСПЕШНО НАСТРОЕНО И ЗАПУЩЕНО В ФОНЕ![/bold green]\n"
-            f"Активные модули: [cyan]{', '.join(modules)}[/cyan]\n"
+            f"Настроенные модули: [cyan]{', '.join(modules)}[/cyan]\n"
             "Программу можно смело закрывать — модули работают прямо сейчас\n"
             "и будут запускаться автоматически после каждой перезагрузки ПК."
-            + warp_tip
+            + tunnel_tip
             + geo_tip
             + f"\n\n[cyan]Если Kalitka помогла[/cyan] — подпишитесь на канал новостей и обновлений,\n"
               f"это лучшая благодарность: [bold yellow]{CHANNEL_URL}[/bold yellow] ({CHANNEL_HANDLE})",
@@ -487,7 +505,7 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
 
 
 def run_first_run_wizard() -> str:
-    """First-launch flow: straight to module selection without extra settings menus."""
+    """First-launch flow: straight to module selection with no extra settings menus."""
     console.print("\n" + "=" * 68)
     console.print("[bold cyan]ПЕРВЫЙ ЗАПУСК KALITKA — ВЫБОР МОДУЛЕЙ[/bold cyan]")
     console.print("=" * 68)
@@ -497,8 +515,6 @@ def run_first_run_wizard() -> str:
     if not modules:
         return "exit"
 
-    if "geo" in modules and "warp" not in modules:
-        modules.append("warp")
     state["enabled_modules"] = modules
     save_state(state)
 
@@ -545,16 +561,43 @@ def run_first_run_wizard() -> str:
     if "telegram" in modules:
         setup_telegram_module(regenerate_secret=False, run_preflight=False, start_after=False, offer_link=False)
 
-    # 3. Cloudflare WARP (usque + sing-box)
+    # 3. Cloudflare WARP (independent from Subscription)
+    warp_ready = False
     if "warp" in modules:
-        setup_warp_module(bundle=bundle, is_reinstall=False, run_preflight=False)
+        warp_ready = setup_warp_module(bundle=bundle, is_reinstall=False, run_preflight=False, set_active=False)
 
-    # 4. Geoblock / Own Subscription (VLESS etc. paired with WARP)
+    # 4. Subscription (independent from WARP; modes A / B / C)
+    geo_ready = False
     if "geo" in modules:
-        if not setup_geo_module(run_preflight=False):
+        geo_ready = setup_geo_module(run_preflight=False, set_active=False)
+        if not geo_ready:
             console.print(
-                "[yellow][!] Модуль Геоблок пока не настроен (можно настроить позже в «Управление сервисами → Геоблок»).[/yellow]"
+                "[yellow][!] Модуль «Подписка» пока не настроен (можно настроить позже в «Управление сервисами → Подписка»).[/yellow]"
             )
+
+    # Choose which tunnel to activate if both WARP and Subscription were set up
+    st = load_state()
+    if warp_ready and geo_ready:
+        chosen_tunnel = select_menu(
+            title="Настроены и WARP, и Подписка. Что запустить сейчас по умолчанию?",
+            options=[
+                ("geo", "Подписка (выбранный вами режим А/Б/В)"),
+                ("warp", "Cloudflare WARP"),
+            ],
+            default_index=0,
+            console=console,
+            subtitle="Одновременно работает что-то одно. Переключиться можно в любой момент в «Управление сервисами».",
+            allow_esc=False,
+            box_title="ВЫБОР",
+        )
+        st["active_tunnel"] = chosen_tunnel
+        save_state(st)
+    elif geo_ready:
+        st["active_tunnel"] = "geo"
+        save_state(st)
+    elif warp_ready:
+        st["active_tunnel"] = "warp"
+        save_state(st)
 
     console.print("\n" + "=" * 68)
     console.print(f"[bold green]Выбранные модули настроены: {', '.join(modules)}[/bold green]")
@@ -576,7 +619,7 @@ def run_first_run_wizard() -> str:
         ],
         default_index=0,
         console=console,
-        subtitle="Скрытый режим с правильным порядком старта: winws2 → tg-ws-proxy → usque → sing-box.",
+        subtitle="Скрытый режим с правильным порядком запуска.",
         allow_esc=True,
         esc_value="home",
         box_title="МЕНЮ",

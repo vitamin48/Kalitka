@@ -9,6 +9,7 @@ from bench.tester import YouTubeDeepTester
 from config.settings import GEO_OUTBOUNDS_FILE, USQUE_LOG_FILE, WARP_CONFIG_FILE, load_state
 from core.dns_helper import diagnose_youtube_dns
 from core.orchestrator import (
+    get_active_tunnel,
     get_combine_status,
     is_adapter_up,
     is_any_combine_running,
@@ -33,6 +34,7 @@ from ui.shared import (
     CHANNEL_DIRECT_URL,
     CHANNEL_HANDLE,
     CHANNEL_URL,
+    GEO_MODE_SHORT,
     SERVICE_DISPLAY_NAMES,
     console,
     format_service_status_markup,
@@ -137,6 +139,8 @@ def run_startup_warp_check() -> None:
     """Read-only WARP health check on startup: warns without auto-restarting."""
     state = load_state()
     modules = get_active_modules(state)
+    if get_active_tunnel(state) != "warp":
+        return
     if "warp" not in modules or not WARP_CONFIG_FILE.exists():
         return
     if not (is_autostart_installed() or is_any_combine_running()):
@@ -167,6 +171,7 @@ def _run_readonly_diagnostics() -> None:
     state = load_state()
     modules = get_active_modules(state)
     running = get_combine_status()
+    active_tunnel = get_active_tunnel(state)
 
     status_summary = [
         f"{SERVICE_DISPLAY_NAMES[mid]}: {format_service_status_markup(get_service_status(mid, state))}"
@@ -177,7 +182,7 @@ def _run_readonly_diagnostics() -> None:
         f"  Автозапуск (Планировщик)  : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
     if "geo" in modules:
         console.print(
-            f"  Автообновление Геоблока   : {'[green]УСТАНОВЛЕНО[/green]' if is_geo_updater_installed() else '[dim]НЕТ[/dim]'}")
+            f"  Автообновление Подписки   : {'[green]УСТАНОВЛЕНО[/green]' if is_geo_updater_installed() else '[dim]НЕТ[/dim]'}")
     for bname, pids in running.items():
         console.print(f"  Процесс {bname:<16}: " + (
             f"[green]РАБОТАЕТ (PID {pids})[/green]" if pids else "[dim]остановлен[/dim]"))
@@ -234,14 +239,8 @@ def _run_readonly_diagnostics() -> None:
         console.print(f"  [dim]Ссылка прокси: {link}[/dim]")
         if not alive:
             any_failed = True
-        if "warp" in modules:
-            console.print(
-                "  [dim]DC2/DC4 идут через tg-ws-proxy; прямой трафик/звонки Telegram направлены через WARP.[/dim]")
-    elif "warp" in modules:
-        console.print(
-            "  [dim]Telegram (чаты, медиа и звонки) автоматически направлен через WARP без локального прокси.[/dim]")
 
-    if "warp" in modules:
+    if "warp" in modules and active_tunnel == "warp":
         wport = int(state.get("warp_socks_port") or 1080)
         cur_sni = str(state.get("warp_sni") or "?")
         top3 = list(state.get("warp_top_snis") or [])
@@ -270,26 +269,31 @@ def _run_readonly_diagnostics() -> None:
         tot_cnt = int(state.get("geo_last_total_count") or 0)
         last_ts = float(state.get("geo_last_updated") or 0.0)
         last_str = datetime.fromtimestamp(last_ts).strftime("%d.%m %H:%M") if last_ts > 0 else "никогда"
-        if bool(state.get("geo_paused", False)):
-            console.print(
-                f"  [yellow][STOP][/yellow] Геоблок (geo-out): остановлен пользователем | Сохранено: {ok_cnt}/{tot_cnt} | Обновлено: {last_str}"
-            )
-        elif not GEO_OUTBOUNDS_FILE.exists() or ok_cnt == 0:
-            console.print("  [yellow][!][/yellow] Геоблок: узлы подписки ещё не отобраны.")
-            any_failed = True
+        cur_mode = str(state.get("geo_mode") or "smart")
+        ai_tag = "да" if bool(state.get("geo_last_checked_ai", False)) else "нет"
+        if not GEO_OUTBOUNDS_FILE.exists() or ok_cnt == 0:
+            console.print("  [yellow][!][/yellow] Подписка: серверы ещё не отобраны.")
+            if active_tunnel == "geo":
+                any_failed = True
         else:
             console.print(
-                f"  [dim]Геоблок (geo-out): сохранено {ok_cnt} из {tot_cnt} | Обновлено: {last_str}[/dim]")
-            if is_geo_running(state):
-                api_ok, alive, tested = get_geo_clash_alive_status(state)
-                if api_ok and tested > 0:
-                    color = "green" if alive > 0 else "red"
-                    console.print(
-                        f"  [{color}][{'OK' if alive > 0 else 'FAIL'}][/{color}] Clash API geo-out: живых {alive} из {tested}")
-                    if alive == 0:
-                        any_failed = True
-                elif api_ok:
-                    console.print("  [dim]Clash API geo-out: urltest ещё не завершил первую проверку.[/dim]")
+                f"  [dim]Подписка ({GEO_MODE_SHORT.get(cur_mode, cur_mode)}): сохранено {ok_cnt}/{tot_cnt} | "
+                f"Проверка AI: {ai_tag} | Обновлено: {last_str}[/dim]"
+            )
+            if active_tunnel == "geo":
+                if not is_geo_running(state):
+                    console.print("  [yellow][STOP][/yellow] Подписка сейчас не запущена.")
+                    any_failed = True
+                else:
+                    api_ok, alive, tested = get_geo_clash_alive_status(state)
+                    if api_ok and tested > 0:
+                        color = "green" if alive > 0 else "red"
+                        console.print(
+                            f"  [{color}][{'OK' if alive > 0 else 'FAIL'}][/{color}] Серверы Подписки: живых {alive} из {tested}")
+                        if alive == 0:
+                            any_failed = True
+                    elif api_ok:
+                        console.print("  [dim]Подписка: проверка живых серверов ещё не завершена.[/dim]")
 
     if any_failed:
         console.print("\n[yellow][!] Диагностика завершена: есть замечания выше.[/yellow]")

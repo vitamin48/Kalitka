@@ -19,11 +19,12 @@ from config.settings import (
     SINGBOX_CONFIG_FILE,
     SINGBOX_EXE,
     SINGBOX_LOG_FILE,
+    WARP_CONFIG_FILE,
     load_state,
     save_state,
 )
 from core.dns_helper import DOH_PROVIDERS, probe_working_doh_provider
-from core.updater import GEO_RULESETS, load_geosite_catalog
+from core.updater import GEO_RULESETS, RU_RULESETS, load_geosite_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -125,34 +126,25 @@ def read_domain_list(path: Path) -> list[str]:
     return items
 
 
-def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: str | None = None) -> dict:
-    """
-    Build unified sing-box 1.12+ TUN configuration:
-    - Own bypass executables -> direct (placed ABOVE hijack-dns to avoid DNS interception)
-    - RU domains, private IPs -> direct (and RU TLDs pinned to dns-direct before FakeIP)
-    - YouTube / Discord -> direct (if handled by Zapret2 modules, so winws2 intercepts them)
-    - Geoblock (itdoginfo geoblock.srs + google_ai.srs + domains_geo.txt) -> reject UDP/443 + geo-out ABOVE WARP
-    - Telegram web domains -> ALWAYS via warp-out when WARP is enabled
-    - Telegram + WARP -> tg-ws-proxy.exe stays fast direct (DC2/DC4 WS); direct Telegram.exe TCP+UDP -> warp-out
-    - WARP only (no Telegram module) -> ALL Telegram traffic (TCP + UDP + domains) goes to warp-out
-    - Selected local .srs rule_sets & domains_warp.txt -> reject UDP/443 (avoids usque#151 stalls) + warp-out
-    """
-    warp_socks_port = int(state.get("warp_socks_port") or 1080)
-    selected_geosites = list(state.get("warp_geosites") or [])
-    geo_enabled = ("geo" in enabled_modules) and (not bool(state.get("geo_paused", False)))
+def _resolve_tunnel_mode(state: dict, enabled_modules: list[str], tunnel_mode: str | None) -> str:
+    if tunnel_mode in ("warp", "geo"):
+        return tunnel_mode
+    saved = str(state.get("active_tunnel") or "")
+    if saved in ("warp", "geo"):
+        return saved
+    if "geo" in enabled_modules and "warp" not in enabled_modules:
+        return "geo"
+    if "warp" in enabled_modules:
+        return "warp"
+    if "geo" in enabled_modules and GEO_OUTBOUNDS_FILE.exists():
+        return "geo"
+    if WARP_CONFIG_FILE.exists():
+        return "warp"
+    return "geo"
 
-    if "youtube" in enabled_modules and "youtube" in selected_geosites:
-        selected_geosites.remove("youtube")
-    if "discord" in enabled_modules and "discord" in selected_geosites:
-        selected_geosites.remove("discord")
 
-    catalog_map = {str(item.get("id")): item for item in load_geosite_catalog() if item.get("id")}
-    warp_domains = read_domain_list(RUNTIME_DOMAINS_WARP)
-    geo_domains = read_domain_list(RUNTIME_DOMAINS_GEO) if geo_enabled else []
-    yt_domains = read_domain_list(RUNTIME_DOMAINS_YOUTUBE) if "youtube" in enabled_modules else []
-    dc_domains = read_domain_list(RUNTIME_DOMAINS_DISCORD) if "discord" in enabled_modules else []
-
-    geo_data = load_geo_outbounds_data() if geo_enabled else {"outbounds": [], "meta": []}
+def _load_geo_outbounds_list() -> tuple[list[dict[str, Any]], list[str]]:
+    geo_data = load_geo_outbounds_data()
     geo_outbounds: list[dict[str, Any]] = []
     geo_tags: list[str] = []
     reserved_tags = {"direct", "warp-out", "geo-out"}
@@ -167,24 +159,34 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
         clean_ob.pop("bind_interface", None)
         geo_outbounds.append(clean_ob)
         geo_tags.append(tag)
+    return geo_outbounds, geo_tags
 
-    rule_sets: list[dict] = []
-    geo_rule_tags: list[str] = []
-    if geo_enabled and geo_tags:
-        for cid, _ in GEO_RULESETS:
-            srs_path = RULESETS_DIR / f"{cid}.srs"
-            if srs_path.exists() and srs_path.stat().st_size > 32:
-                tag = f"rs-geo-{cid}"
-                rule_sets.append({
-                    "type": "local",
-                    "tag": tag,
-                    "format": "binary",
-                    "path": str(srs_path),
-                })
-                geo_rule_tags.append(tag)
 
-    geo_active = bool(geo_enabled and geo_tags and (geo_domains or geo_rule_tags))
+def _append_local_rulesets(
+        rule_sets: list[dict],
+        ids_with_urls: tuple[tuple[str, str], ...],
+        tag_prefix: str,
+) -> list[str]:
+    tags: list[str] = []
+    for cid, _ in ids_with_urls:
+        srs_path = RULESETS_DIR / f"{cid}.srs"
+        if srs_path.exists() and srs_path.stat().st_size > 32:
+            tag = f"{tag_prefix}{cid}"
+            rule_sets.append({
+                "type": "local",
+                "tag": tag,
+                "format": "binary",
+                "path": str(srs_path),
+            })
+            tags.append(tag)
+    return tags
 
+
+def _append_selected_rkn_rulesets(
+        rule_sets: list[dict],
+        selected_geosites: list[str],
+        catalog_map: dict[str, dict],
+) -> tuple[list[str], list[str]]:
     active_rule_tags: list[str] = []
     dns_safe_rule_tags: list[str] = []
     for cid in selected_geosites:
@@ -204,142 +206,20 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
                 dns_safe_rule_tags.append(tag)
             else:
                 logger.debug("Skipping mixed rule-set '%s' in dns.rules (kept in route.rules)", cid)
+    return active_rule_tags, dns_safe_rule_tags
 
-    dns_rules: list[dict] = [
-        # Keep Russian TLDs on real DNS before FakeIP rules
-        {"domain_suffix": RUSSIAN_TLDS, "server": "dns-direct"},
-    ]
-    route_rules: list[dict] = [
-        {"action": "sniff"},
-        # Critical anti-loop rule: keep our own binaries (and their DNS queries) outside sing-box TUN
-        {
-            "process_name": ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"],
-            "outbound": "direct",
-        },
-        {"protocol": "dns", "action": "hijack-dns"},
-        {"ip_is_private": True, "outbound": "direct"},
-        # Keep Russian TLDs direct
-        {"domain_suffix": RUSSIAN_TLDS, "outbound": "direct"},
-    ]
 
-    if yt_domains:
-        route_rules.append({"domain_suffix": yt_domains, "outbound": "direct"})
-        dns_rules.append({"domain_suffix": yt_domains, "server": "dns-direct"})
-
-    if dc_domains:
-        route_rules.append({"domain_suffix": dc_domains, "outbound": "direct"})
-        dns_rules.append({"domain_suffix": dc_domains, "server": "dns-direct"})
-
-    # Geoblock (itdoginfo geoblock.srs + google_ai.srs + custom domains_geo.txt) goes ABOVE WARP/russia_inside
-    if geo_active:
-        if geo_rule_tags:
-            route_rules.append({
-                "rule_set": geo_rule_tags,
-                "network": "udp",
-                "port": 443,
-                "action": "reject",
-            })
-            route_rules.append({"rule_set": geo_rule_tags, "outbound": "geo-out"})
-            dns_rules.append({"rule_set": geo_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
-        if geo_domains:
-            # Force browsers to drop QUIC (UDP 443) and fall back immediately to reliable TCP HTTP/2 over proxy
-            route_rules.append({
-                "domain_suffix": geo_domains,
-                "network": "udp",
-                "port": 443,
-                "action": "reject",
-            })
-            route_rules.append({"domain_suffix": geo_domains, "outbound": "geo-out"})
-            dns_rules.append({"domain_suffix": geo_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
-
-    # Always route Telegram web domains (e.g. telegram.org installer downloads, t.me) through WARP
-    route_rules.append({
-        "domain_suffix": TELEGRAM_DOMAINS,
-        "outbound": "warp-out",
-    })
-    dns_rules.append({
-        "domain_suffix": TELEGRAM_DOMAINS,
-        "query_type": ["A", "AAAA"],
-        "server": "dns-fakeip",
-    })
-
-    # Route direct Telegram app TCP+UDP (fallback DC1/DC5/calls) through WARP;
-    # 127.0.0.1:1443 hits ip_is_private->direct and tg-ws-proxy.exe hits process_name->direct (fast DC2/DC4 WS)
-    route_rules.append({
-        "process_name": TELEGRAM_PROCESS_NAMES,
-        "outbound": "warp-out",
-    })
-    route_rules.append({
-        "ip_cidr": TELEGRAM_IP_CIDRS,
-        "outbound": "warp-out",
-    })
-    if "telegram" in enabled_modules:
-        logger.info(
-            "sing-box rule: Telegram + WARP -> tg-ws-proxy stays direct (DC2/DC4 WS), direct Telegram app TCP+UDP -> warp-out")
-    else:
-        logger.info("sing-box rule: WARP without Telegram proxy -> full Telegram traffic via warp-out")
-
-    if active_rule_tags:
-        # Drop QUIC (UDP 443) on WARP sites so Instagram/Meta/X use TCP HTTP/2 immediately (avoids usque#151 UDP bug)
-        route_rules.append({
-            "rule_set": active_rule_tags,
-            "network": "udp",
-            "port": 443,
-            "action": "reject",
-        })
-        route_rules.append({"rule_set": active_rule_tags, "outbound": "warp-out"})
-    if dns_safe_rule_tags:
-        dns_rules.append({"rule_set": dns_safe_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
-
-    if warp_domains:
-        route_rules.append({
-            "domain_suffix": warp_domains,
-            "network": "udp",
-            "port": 443,
-            "action": "reject",
-        })
-        route_rules.append({"domain_suffix": warp_domains, "outbound": "warp-out"})
-        dns_rules.append({"domain_suffix": warp_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
-
-    outbounds: list[dict[str, Any]] = [
-        {"type": "direct", "tag": "direct"},
-        {
-            "type": "socks",
-            "tag": "warp-out",
-            "server": "127.0.0.1",
-            "server_port": warp_socks_port,
-            "version": "5",
-        },
-    ]
-    if geo_active:
-        outbounds.append({
-            "type": "urltest",
-            "tag": "geo-out",
-            "outbounds": geo_tags,
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": "10m",
-            # Higher tolerance keeps Google/AI sessions sticky on one node instead of bouncing IPs
-            "tolerance": 500,
-            "idle_timeout": "30m",
-        })
-        outbounds.extend(geo_outbounds)
-
-    experimental: dict[str, Any] = {
-        "cache_file": {
-            "enabled": True,
-            "path": str(SINGBOX_CACHE_DB),
-            "store_fakeip": True,
-        }
-    }
-    if geo_enabled and geo_tags:
-        clash_port = int(state.get("geo_clash_api_port") or 9090)
-        clash_secret = get_or_create_clash_api_secret(state)
-        experimental["clash_api"] = {
-            "external_controller": f"127.0.0.1:{clash_port}",
-            "secret": clash_secret,
-        }
-
-    config = {
+def _build_base_config(
+        *,
+        dns_provider: str | None,
+        dns_rules: list[dict],
+        route_rules: list[dict],
+        rule_sets: list[dict],
+        outbounds: list[dict[str, Any]],
+        route_final: str,
+        experimental: dict[str, Any],
+) -> dict:
+    return {
         "log": {
             "level": "warn",
             "output": str(SINGBOX_LOG_FILE),
@@ -376,16 +256,271 @@ def build_singbox_config(state: dict, enabled_modules: list[str], dns_provider: 
             "rule_set": rule_sets,
             "default_domain_resolver": "dns-direct",
             "auto_detect_interface": True,
-            "final": "direct",
+            "final": route_final,
         },
     }
-    return config
 
 
-def write_singbox_config(state: dict, enabled_modules: list[str], dns_provider: str | None = None) -> Path:
-    cfg = build_singbox_config(state, enabled_modules, dns_provider=dns_provider)
+def _build_warp_config(state: dict, enabled_modules: list[str], dns_provider: str | None) -> dict:
+    warp_socks_port = int(state.get("warp_socks_port") or 1080)
+    selected_geosites = list(state.get("warp_geosites") or [])
+    if "youtube" in enabled_modules and "youtube" in selected_geosites:
+        selected_geosites.remove("youtube")
+    if "discord" in enabled_modules and "discord" in selected_geosites:
+        selected_geosites.remove("discord")
+
+    catalog_map = {str(item.get("id")): item for item in load_geosite_catalog() if item.get("id")}
+    warp_domains = read_domain_list(RUNTIME_DOMAINS_WARP)
+    yt_domains = read_domain_list(RUNTIME_DOMAINS_YOUTUBE) if "youtube" in enabled_modules else []
+    dc_domains = read_domain_list(RUNTIME_DOMAINS_DISCORD) if "discord" in enabled_modules else []
+
+    rule_sets: list[dict] = []
+    active_rule_tags, dns_safe_rule_tags = _append_selected_rkn_rulesets(rule_sets, selected_geosites, catalog_map)
+
+    dns_rules: list[dict] = [
+        {"domain_suffix": RUSSIAN_TLDS, "server": "dns-direct"},
+    ]
+    route_rules: list[dict] = [
+        {"action": "sniff"},
+        # Critical anti-loop rule: keep our own binaries (and their DNS queries) outside sing-box TUN
+        {
+            "process_name": ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"],
+            "outbound": "direct",
+        },
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"ip_is_private": True, "outbound": "direct"},
+        {"domain_suffix": RUSSIAN_TLDS, "outbound": "direct"},
+    ]
+
+    if yt_domains:
+        route_rules.append({"domain_suffix": yt_domains, "outbound": "direct"})
+        dns_rules.append({"domain_suffix": yt_domains, "server": "dns-direct"})
+
+    if dc_domains:
+        route_rules.append({"domain_suffix": dc_domains, "outbound": "direct"})
+        dns_rules.append({"domain_suffix": dc_domains, "server": "dns-direct"})
+
+    route_rules.append({"domain_suffix": TELEGRAM_DOMAINS, "outbound": "warp-out"})
+    dns_rules.append({"domain_suffix": TELEGRAM_DOMAINS, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+    # Direct Telegram app TCP+UDP (fallback DC1/DC5/calls) through WARP;
+    # 127.0.0.1:1443 hits ip_is_private->direct and tg-ws-proxy.exe hits process_name->direct
+    route_rules.append({"process_name": TELEGRAM_PROCESS_NAMES, "outbound": "warp-out"})
+    route_rules.append({"ip_cidr": TELEGRAM_IP_CIDRS, "outbound": "warp-out"})
+    if "telegram" in enabled_modules:
+        logger.info("sing-box [warp]: tg-ws-proxy stays direct (DC2/DC4 WS), direct Telegram app -> warp-out")
+    else:
+        logger.info("sing-box [warp]: no Telegram proxy -> full Telegram traffic via warp-out")
+
+    if active_rule_tags:
+        # Drop QUIC (UDP 443) so Instagram/Meta/X fall back to TCP HTTP/2 (avoids usque#151 UDP bug)
+        route_rules.append({"rule_set": active_rule_tags, "network": "udp", "port": 443, "action": "reject"})
+        route_rules.append({"rule_set": active_rule_tags, "outbound": "warp-out"})
+    if dns_safe_rule_tags:
+        dns_rules.append({"rule_set": dns_safe_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+    if warp_domains:
+        route_rules.append({"domain_suffix": warp_domains, "network": "udp", "port": 443, "action": "reject"})
+        route_rules.append({"domain_suffix": warp_domains, "outbound": "warp-out"})
+        dns_rules.append({"domain_suffix": warp_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+    outbounds: list[dict[str, Any]] = [
+        {"type": "direct", "tag": "direct"},
+        {
+            "type": "socks",
+            "tag": "warp-out",
+            "server": "127.0.0.1",
+            "server_port": warp_socks_port,
+            "version": "5",
+        },
+    ]
+    experimental: dict[str, Any] = {
+        "cache_file": {
+            "enabled": True,
+            "path": str(SINGBOX_CACHE_DB),
+            "store_fakeip": True,
+        }
+    }
+    return _build_base_config(
+        dns_provider=dns_provider,
+        dns_rules=dns_rules,
+        route_rules=route_rules,
+        rule_sets=rule_sets,
+        outbounds=outbounds,
+        route_final="direct",
+        experimental=experimental,
+    )
+
+
+def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str | None) -> dict:
+    geo_mode = str(state.get("geo_mode") or "smart")
+    if geo_mode not in ("full", "smart", "geo_only"):
+        geo_mode = "smart"
+
+    geo_outbounds, geo_tags = _load_geo_outbounds_list()
+    rule_sets: list[dict] = []
+    dns_rules: list[dict] = []
+    route_rules: list[dict] = [{"action": "sniff"}]
+    route_final = "direct"
+
+    outbounds: list[dict[str, Any]] = [{"type": "direct", "tag": "direct"}]
+    experimental: dict[str, Any] = {
+        "cache_file": {
+            "enabled": True,
+            "path": str(SINGBOX_CACHE_DB),
+            "store_fakeip": True,
+        }
+    }
+
+    if geo_tags:
+        outbounds.append({
+            "type": "urltest",
+            "tag": "geo-out",
+            "outbounds": geo_tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "10m",
+            # Higher tolerance keeps Google/AI sessions sticky on one node instead of bouncing IPs
+            "tolerance": 500,
+            "idle_timeout": "30m",
+        })
+        outbounds.extend(geo_outbounds)
+        clash_port = int(state.get("geo_clash_api_port") or 9090)
+        clash_secret = get_or_create_clash_api_secret(state)
+        experimental["clash_api"] = {
+            "external_controller": f"127.0.0.1:{clash_port}",
+            "secret": clash_secret,
+        }
+
+    logger.info("sing-box [geo]: mode=%s nodes=%d", geo_mode, len(geo_tags))
+
+    if geo_mode == "full":
+        # Mode A: ALL traffic via subscription VPN (except LAN and helper binaries)
+        route_rules.append({"process_name": ["usque.exe", "deno.exe"], "outbound": "direct"})
+        route_rules.append({"protocol": "dns", "action": "hijack-dns"})
+        route_rules.append({"ip_is_private": True, "outbound": "direct"})
+        if geo_tags:
+            dns_rules.append({"query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+            route_final = "geo-out"
+        return _build_base_config(
+            dns_provider=dns_provider,
+            dns_rules=dns_rules,
+            route_rules=route_rules,
+            rule_sets=rule_sets,
+            outbounds=outbounds,
+            route_final=route_final,
+            experimental=experimental,
+        )
+
+    # Modes B ("smart") and C ("geo_only") share anti-loop, DNS hijack, private IPs, and geoblock rules
+    route_rules.append({
+        "process_name": ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"],
+        "outbound": "direct",
+    })
+    route_rules.append({"protocol": "dns", "action": "hijack-dns"})
+    route_rules.append({"ip_is_private": True, "outbound": "direct"})
+
+    yt_all_domains = read_domain_list(RUNTIME_DOMAINS_YOUTUBE)
+    dc_domains = read_domain_list(RUNTIME_DOMAINS_DISCORD) if "discord" in enabled_modules else []
+    geo_domains = read_domain_list(RUNTIME_DOMAINS_GEO)
+
+    if geo_mode == "geo_only":
+        dns_rules.append({"domain_suffix": RUSSIAN_TLDS, "server": "dns-direct"})
+        route_rules.append({"domain_suffix": RUSSIAN_TLDS, "outbound": "direct"})
+
+    if "youtube" in enabled_modules and yt_all_domains:
+        route_rules.append({"domain_suffix": yt_all_domains, "outbound": "direct"})
+        dns_rules.append({"domain_suffix": yt_all_domains, "server": "dns-direct"})
+    elif geo_mode == "smart" and geo_tags and yt_all_domains:
+        # In smart mode without Zapret 2 YouTube module, route YouTube via VPN so it works
+        route_rules.append({"domain_suffix": yt_all_domains, "network": "udp", "port": 443, "action": "reject"})
+        route_rules.append({"domain_suffix": yt_all_domains, "outbound": "geo-out"})
+        dns_rules.append({"domain_suffix": yt_all_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+    if dc_domains:
+        route_rules.append({"domain_suffix": dc_domains, "outbound": "direct"})
+        dns_rules.append({"domain_suffix": dc_domains, "server": "dns-direct"})
+
+    if geo_tags:
+        geo_rule_tags = _append_local_rulesets(rule_sets, GEO_RULESETS, "rs-geo-")
+        if geo_rule_tags:
+            route_rules.append({"rule_set": geo_rule_tags, "network": "udp", "port": 443, "action": "reject"})
+            route_rules.append({"rule_set": geo_rule_tags, "outbound": "geo-out"})
+            dns_rules.append({"rule_set": geo_rule_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+        if geo_domains:
+            route_rules.append({"domain_suffix": geo_domains, "network": "udp", "port": 443, "action": "reject"})
+            route_rules.append({"domain_suffix": geo_domains, "outbound": "geo-out"})
+            dns_rules.append({"domain_suffix": geo_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+    if geo_mode == "smart" and geo_tags:
+        # Mode B: RKN blocks + Telegram via VPN; Russian sites & unblocked foreign sites direct
+        route_rules.append({"domain_suffix": TELEGRAM_DOMAINS, "outbound": "geo-out"})
+        dns_rules.append({"domain_suffix": TELEGRAM_DOMAINS, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+        route_rules.append({"process_name": TELEGRAM_PROCESS_NAMES, "outbound": "geo-out"})
+        route_rules.append({"ip_cidr": TELEGRAM_IP_CIDRS, "outbound": "geo-out"})
+
+        selected_geosites = list(state.get("warp_geosites") or ["russia_inside"])
+        if "youtube" in enabled_modules and "youtube" in selected_geosites:
+            selected_geosites.remove("youtube")
+        if "discord" in enabled_modules and "discord" in selected_geosites:
+            selected_geosites.remove("discord")
+        catalog_map = {str(item.get("id")): item for item in load_geosite_catalog() if item.get("id")}
+        rkn_rule_tags, rkn_dns_safe_tags = _append_selected_rkn_rulesets(rule_sets, selected_geosites, catalog_map)
+        warp_domains = read_domain_list(RUNTIME_DOMAINS_WARP)
+
+        if rkn_rule_tags:
+            route_rules.append({"rule_set": rkn_rule_tags, "network": "udp", "port": 443, "action": "reject"})
+            route_rules.append({"rule_set": rkn_rule_tags, "outbound": "geo-out"})
+        if rkn_dns_safe_tags:
+            dns_rules.append({"rule_set": rkn_dns_safe_tags, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+        if warp_domains:
+            route_rules.append({"domain_suffix": warp_domains, "network": "udp", "port": 443, "action": "reject"})
+            route_rules.append({"domain_suffix": warp_domains, "outbound": "geo-out"})
+            dns_rules.append({"domain_suffix": warp_domains, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
+
+        # Direct Russian services, banks, and RU IP ranges (placed below RKN/geoblock rules)
+        ru_tags = _append_local_rulesets(rule_sets, RU_RULESETS, "rs-ru-")
+        if ru_tags:
+            route_rules.append({"rule_set": ru_tags, "outbound": "direct"})
+            if "rs-ru-geosite_ru" in ru_tags:
+                dns_rules.append({"rule_set": ["rs-ru-geosite_ru"], "server": "dns-direct"})
+        route_rules.append({"domain_suffix": RUSSIAN_TLDS, "outbound": "direct"})
+        dns_rules.append({"domain_suffix": RUSSIAN_TLDS, "server": "dns-direct"})
+
+    return _build_base_config(
+        dns_provider=dns_provider,
+        dns_rules=dns_rules,
+        route_rules=route_rules,
+        rule_sets=rule_sets,
+        outbounds=outbounds,
+        route_final=route_final,
+        experimental=experimental,
+    )
+
+
+def build_singbox_config(
+        state: dict,
+        enabled_modules: list[str],
+        dns_provider: str | None = None,
+        tunnel_mode: str | None = None,
+) -> dict:
+    """Build mutually exclusive sing-box 1.12+ TUN configuration for either WARP or Subscription."""
+    mode = _resolve_tunnel_mode(state, enabled_modules, tunnel_mode)
+    if mode == "geo":
+        return _build_geo_config(state, enabled_modules, dns_provider)
+    return _build_warp_config(state, enabled_modules, dns_provider)
+
+
+def write_singbox_config(
+        state: dict,
+        enabled_modules: list[str],
+        dns_provider: str | None = None,
+        tunnel_mode: str | None = None,
+) -> Path:
+    cfg = build_singbox_config(state, enabled_modules, dns_provider=dns_provider, tunnel_mode=tunnel_mode)
     SINGBOX_CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    logger.info("Wrote sing-box config to %s", SINGBOX_CONFIG_FILE)
+    logger.info("Wrote sing-box config (%s) to %s", tunnel_mode or state.get("active_tunnel") or "auto",
+                SINGBOX_CONFIG_FILE)
     return SINGBOX_CONFIG_FILE
 
 

@@ -34,9 +34,9 @@ CHANNEL_DIRECT_TG_URI = "tg://resolve?domain=kalitka_one&direct"
 MODULE_META = [
     ("youtube", "YouTube (Zapret 2)"),
     # ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),  # Временно отключён
-    ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; с WARP звонки идут через WARP)"),
-    ("warp", "Cloudflare WARP (usque MASQUE + единый TUN sing-box, russia_inside + domains_warp.txt)"),
-    ("geo", "Геоблок / Своя подписка (VLESS и др. для AI Studio/OpenAI/Claude; работает в паре с WARP)"),
+    ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; звонки — через WARP или Подписку)"),
+    ("warp", "Cloudflare WARP (Прокси, открывает сайты без геоблока)"),
+    ("geo", "Подписка (добавить свою конфигурацию; работает отдельно от WARP)"),
 ]
 
 ALL_SERVICE_IDS: tuple[str, ...] = ("youtube", "telegram", "warp", "geo")
@@ -45,8 +45,25 @@ SERVICE_DISPLAY_NAMES = {
     "youtube": "YouTube",
     "telegram": "Telegram",
     "warp": "WARP",
-    "geo": "Геоблок",
+    "geo": "Подписка",
 }
+
+GEO_MODE_LABELS = {
+    "full": "А. Весь трафик через VPN",
+    "smart": "Б. Умная маршрутизация (Сайты РФ напрямую, что работает медленно и геоблок через VPN)",
+    "geo_only": "В. Только геоблок (остальное напрямую. Полезно, если подписка общедоступна)",
+}
+
+GEO_MODE_SHORT = {
+    "full": "А: Весь трафик",
+    "smart": "Б: Умная маршрутизация",
+    "geo_only": "В: Только геоблок",
+}
+
+
+def geo_mode_needs_ai_check(geo_mode: str) -> bool:
+    """Modes B (smart) and C (geo_only) require AI Studio / Gemini captcha verification."""
+    return geo_mode in ("smart", "geo_only")
 
 
 def get_active_modules(state: dict) -> list[str]:
@@ -160,16 +177,13 @@ def select_modules_menu(current: list[str]) -> list[str]:
         options=MODULE_META,
         default_selected=clean_current,
         console=console,
-        subtitle="Стрелки ↑/↓ — перемещение, Пробел — отметить, Enter — подтвердить.",
+        subtitle=(
+            "Стрелки ↑/↓ — перемещение, Пробел — отметить, Enter — подтвердить.\n"
+            "WARP и Подписка можно настроить оба, но одновременно работает что-то одно."
+        ),
         require_one=True,
         box_title="МЕНЮ",
     )
-    if "geo" in chosen and "warp" not in chosen:
-        chosen.append("warp")
-        console.print(
-            "[cyan][i] Модуль «Геоблок / Своя подписка» пока работает в паре с WARP (единый sing-box TUN) — "
-            "модуль WARP включён автоматически.[/cyan]"
-        )
     return chosen
 
 
@@ -186,7 +200,7 @@ def select_warp_geosites_menu(current: list[str], enabled_modules: list[str]) ->
         options.append((cid, label))
 
     return checkbox_menu(
-        title="Расширенные geosite-списки для WARP:",
+        title="Расширенные списки заблокированных сайтов:",
         options=options,
         default_selected=current,
         console=console,

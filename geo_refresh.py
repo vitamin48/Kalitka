@@ -18,8 +18,8 @@ from config.settings import (
     ensure_app_dirs,
     load_state,
 )
-from core.orchestrator import get_combine_status, restart_singbox_only
-from core.updater import download_geo_rulesets
+from core.orchestrator import get_active_tunnel, get_combine_status, restart_singbox_only
+from core.updater import download_geo_rulesets, download_ru_rulesets, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 
 HOURLY_REFRESH_SEC = 3600.0
@@ -141,20 +141,21 @@ def main() -> int:
     try:
         state = load_state()
         modules = [m for m in (state.get("enabled_modules") or []) if m != "discord"]
-        if "geo" not in modules or "warp" not in modules:
+        if "geo" not in modules:
             return 0
-        if not force and bool(state.get("geo_paused", False)):
-            logger.info("Geo module is paused by user; skipping refresh/reload.")
+        if not force and get_active_tunnel(state) != "geo":
+            logger.info("Active tunnel is not 'geo'; skipping background refresh.")
             return 0
 
         sub_url = str(state.get("geo_sub_url") or "").strip()
         manual = list(state.get("geo_manual_links") or [])
         if not sub_url and not manual:
-            logger.info("No geo subscription URL or manual links configured; skipping.")
+            logger.info("No subscription URL or manual links configured; skipping.")
             return 0
 
         if not force and _is_in_failure_backoff():
-            logger.info("Geo refresh is in failure backoff (%ds); skipping this tick.", int(FAILURE_BACKOFF_SEC))
+            logger.info("Subscription refresh is in failure backoff (%ds); skipping this tick.",
+                        int(FAILURE_BACKOFF_SEC))
             return 0
 
         status = get_combine_status()
@@ -178,29 +179,47 @@ def main() -> int:
         if not reason:
             return 0
 
-        logger.info("Starting geo refresh: %s", reason)
-        _, rs_warns = download_geo_rulesets(force=False, console=None)
-        for w in rs_warns:
-            logger.warning("geo ruleset warning: %s", w)
+        geo_mode = str(state.get("geo_mode") or "smart")
+        check_ai = geo_mode in ("smart", "geo_only")
+        logger.info("Starting subscription refresh (mode=%s, check_ai=%s): %s", geo_mode, check_ai, reason)
 
-        ok, top, msg = run_geo_picker(sub_url=sub_url, manual_links=manual, console=None, save_on_success=True)
+        if geo_mode in ("smart", "geo_only"):
+            _, rs_warns = download_geo_rulesets(force=False, console=None)
+            for w in rs_warns:
+                logger.warning("geo ruleset warning: %s", w)
+        if geo_mode == "smart":
+            _, ru_warns = download_ru_rulesets(force=False, console=None)
+            for w in ru_warns:
+                logger.warning("ru ruleset warning: %s", w)
+            _, rkn_warns = download_selected_rulesets(state.get("warp_geosites") or ["russia_inside"], force=False,
+                                                      console=None)
+            for w in rkn_warns:
+                logger.warning("rkn ruleset warning: %s", w)
+
+        ok, top, msg = run_geo_picker(
+            sub_url=sub_url,
+            manual_links=manual,
+            console=None,
+            save_on_success=True,
+            check_geoblock=check_ai,
+        )
         if not ok or not top:
             _mark_failure()
-            logger.warning("Geo refresh failed (%s); backoff %ds, keeping previous working config untouched.", msg,
-                           int(FAILURE_BACKOFF_SEC))
+            logger.warning("Subscription refresh failed (%s); backoff %ds, keeping previous working config untouched.",
+                           msg, int(FAILURE_BACKOFF_SEC))
             return 1
 
         _clear_failure()
         fresh_state = load_state()
         fresh_mods = [m for m in (fresh_state.get("enabled_modules") or []) if m != "discord"]
-        if "geo" not in fresh_mods or "warp" not in fresh_mods:
-            logger.info("geo/warp disabled while refresh was running; skipping reload.")
+        if "geo" not in fresh_mods:
+            logger.info("geo disabled while refresh was running; skipping reload.")
             return 0
-        if not force and bool(fresh_state.get("geo_paused", False)):
-            logger.info("geo was paused while refresh was running; skipping sing-box reload.")
+        if not force and get_active_tunnel(fresh_state) != "geo":
+            logger.info("Active tunnel switched away from 'geo' while refresh was running; skipping reload.")
             return 0
 
-        cfg_path = write_singbox_config(fresh_state, fresh_mods)
+        cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode="geo")
         v_ok, v_msg = validate_singbox_config(cfg_path)
         if not v_ok:
             _mark_failure()
@@ -208,7 +227,7 @@ def main() -> int:
             return 1
 
         if get_combine_status().get("sing-box.exe"):
-            r_ok, r_msg = restart_singbox_only(fresh_mods)
+            r_ok, r_msg = restart_singbox_only(fresh_mods, tunnel_mode="geo")
             logger.info("sing-box reload result: ok=%s msg=%s", r_ok, r_msg)
         else:
             logger.info("sing-box is not currently running; config updated for next start.")

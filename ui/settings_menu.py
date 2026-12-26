@@ -4,7 +4,6 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from bench.auto_picker import pick_top_strategies
 from bench.blockcheck import run_blockcheck2_for_youtube
 from bench.circular import test_circular_strategy
 from config.settings import (
@@ -13,17 +12,17 @@ from config.settings import (
     RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
-    RUNTIME_STRATEGIES_FILE,
-    WARP_CONFIG_FILE,
     load_state,
     save_state,
 )
 from core.orchestrator import (
+    get_active_tunnel,
     install_combine_autostart,
     install_geo_updater_task,
     is_autostart_installed,
+    is_geo_running,
     is_geo_updater_installed,
-    is_warp_running,
+    is_warp_fully_up,
     is_youtube_running,
     remove_combine_autostart,
     remove_geo_updater_task,
@@ -37,10 +36,11 @@ from core.orchestrator import (
 from core.security_check import add_defender_exclusion, get_security_status, open_smart_app_control_settings
 from core.service import complete_uninstall
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
-from core.updater import BundlePaths, discover_bundle_paths, download_geo_rulesets, download_selected_rulesets
+from core.updater import BundlePaths, discover_bundle_paths, download_geo_rulesets, download_ru_rulesets, \
+    download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.warp import ensure_warp_registered, pick_best_warp_profile, switch_warp_sni_from_top
-from ui.geo_ui import offer_reload_singbox, print_saved_geo_nodes, run_geo_setup_flow
+from ui.geo_ui import offer_reload_singbox, print_saved_geo_nodes, run_geo_setup_flow, switch_geo_mode_flow
 from ui.preflight import (
     ensure_dns_ready,
     ensure_no_active_foreign_tun,
@@ -49,11 +49,11 @@ from ui.preflight import (
     prepare_module_binaries,
 )
 from ui.shared import (
+    GEO_MODE_SHORT,
     console,
     get_active_modules,
     save_youtube_strategy_state,
     select_warp_geosites_menu,
-    serialize_youtube_strategy_entry,
     switch_youtube_strategy_from_top,
 )
 from ui.warp_ui import apply_warp_sni_change_to_running
@@ -102,15 +102,27 @@ def _edit_domain_file(file_path: Path, service_kind: str) -> None:
             console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
         return
 
-    if service_kind in ("warp", "geo"):
-        if "warp" not in fresh_mods or not WARP_CONFIG_FILE.exists():
-            console.print("[dim]Список сохранён (будет учтён после настройки WARP).[/dim]")
+    tunnel = get_active_tunnel(fresh_state)
+    if service_kind == "warp":
+        if tunnel not in ("warp", "geo"):
+            console.print("[dim]Список сохранён (будет учтён после настройки WARP или Подписки в режиме Б).[/dim]")
             return
-        cfg_path = write_singbox_config(fresh_state, fresh_mods)
+        cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode=tunnel)
         ok, msg = validate_singbox_config(cfg_path)
         console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
         if ok:
-            offer_reload_singbox(fresh_mods)
+            offer_reload_singbox(fresh_mods, tunnel_mode=tunnel)
+        return
+
+    if service_kind == "geo":
+        if tunnel != "geo":
+            console.print("[dim]Список сохранён (будет учтён при работе Подписки в режимах Б и В).[/dim]")
+            return
+        cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode="geo")
+        ok, msg = validate_singbox_config(cfg_path)
+        console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
+        if ok and is_geo_running(fresh_state):
+            offer_reload_singbox(fresh_mods, tunnel_mode="geo")
 
 
 def _run_manual_settings_menu() -> None:
@@ -120,8 +132,8 @@ def _run_manual_settings_menu() -> None:
             title="Ручная настройка (списки доменов):",
             options=[
                 ("yt", f"YouTube — открыть {RUNTIME_DOMAINS_YOUTUBE.name}"),
-                ("warp", f"WARP — открыть {RUNTIME_DOMAINS_WARP.name}"),
-                ("geo", f"Геоблок — открыть {RUNTIME_DOMAINS_GEO.name}"),
+                ("warp", f"Заблокированные сайты (WARP / Подписка Б) — открыть {RUNTIME_DOMAINS_WARP.name}"),
+                ("geo", f"Сайты с геоблоком (Подписка Б и В) — открыть {RUNTIME_DOMAINS_GEO.name}"),
                 ("back", "Назад в Настройки"),
             ],
             default_index=0,
@@ -158,7 +170,7 @@ def _run_autostart_menu() -> None:
             console=console,
             subtitle=(
                 f"Статус: {'[green]ВКЛЮЧЁН[/green]' if installed else '[dim]ВЫКЛЮЧЕН[/dim]'}\n"
-                "Порядок старта: winws2 → tg-ws-proxy → usque → sing-box (скрытый режим)."
+                "Запускает активные сервисы в скрытом режиме после входа в Windows."
             ),
             allow_esc=True,
             esc_value="back",
@@ -203,10 +215,10 @@ def _run_other_settings_menu() -> None:
             options.append(("warp_sni_top3", "WARP: быстро переключить SNI из топ-3"))
         options.extend([
             ("warp_sni_repick", "WARP: переподбрать SNI (без удаления warp_config.json)"),
-            ("warp_geosite", "WARP: изменить расширенные geosite-списки (чекбоксы)"),
-            ("geo_refresh", "Геоблок: обновить подписку (без смены URL, 3-этапный фильтр)"),
-            ("geo_top", f"Геоблок: показать текущий топ-{ok_cnt} серверов"),
-            ("geo_task", f"Геоблок: автообновление каждый час — {'Выключить' if task_on else 'Включить'}"),
+            ("warp_geosite", "Списки заблокированных сайтов (WARP / Подписка Б)"),
+            ("geo_refresh", "Подписка: обновить список серверов (без смены URL)"),
+            ("geo_top", f"Подписка: показать текущий топ-{ok_cnt} серверов"),
+            ("geo_task", f"Подписка: автообновление каждый час — {'Выключить' if task_on else 'Включить'}"),
             ("dns_fix", "Система: проверить / исправить DNS (DoH или сброс адаптера)"),
             ("sac", "Система: открыть настройки Smart App Control (Безопасность Windows)"),
             ("excl", f"Система: добавить {APP_DIR} в исключения Защитника Windows"),
@@ -220,7 +232,7 @@ def _run_other_settings_menu() -> None:
             console=console,
             subtitle=(
                 f"Smart App Control: [{sac_color}]{sec.sac_label}[/{sac_color}] | "
-                f"Геоблок: {ok_cnt}/{tot_cnt} ({last_str})"
+                f"Подписка: {ok_cnt}/{tot_cnt} ({last_str})"
             ),
             allow_esc=True,
             esc_value="back",
@@ -304,7 +316,7 @@ def _run_other_settings_menu() -> None:
                     st["enabled_modules"] = cur_mods
                     save_state(st)
                 download_selected_rulesets(st.get("warp_geosites") or ["russia_inside"], console=console)
-                cfg_path = write_singbox_config(st, cur_mods)
+                cfg_path = write_singbox_config(st, cur_mods, tunnel_mode="warp")
                 ok, msg = validate_singbox_config(cfg_path)
                 console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
                 apply_warp_sni_change_to_running(cur_mods)
@@ -314,23 +326,22 @@ def _run_other_settings_menu() -> None:
             state["warp_geosites"] = geosites
             save_state(state)
             download_selected_rulesets(geosites, console=console)
-            cfg_path = write_singbox_config(state, modules)
-            ok, msg = validate_singbox_config(cfg_path)
-            console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
-            if ok:
-                u_alive, sb_alive, _ = is_warp_running()
-                if (u_alive or sb_alive or is_autostart_installed()) and confirm_menu(
-                        "Перезапустить WARP, чтобы применить новые geosite-правила?",
-                        default=True,
-                        console=console,
-                ):
-                    if ensure_no_active_foreign_tun():
-                        r_ok, r_msg = restart_warp_only(modules)
-                        console.print(f"[{'green' if r_ok else 'red'}]{r_msg}[/{'green' if r_ok else 'red'}]")
+            tunnel = get_active_tunnel(state)
+            if tunnel in ("warp", "geo"):
+                cfg_path = write_singbox_config(state, modules, tunnel_mode=tunnel)
+                ok, msg = validate_singbox_config(cfg_path)
+                console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
+                if ok and is_warp_fully_up():
+                    if confirm_menu("Перезапустить WARP, чтобы применить новые списки?", default=True, console=console):
+                        if ensure_no_active_foreign_tun():
+                            r_ok, r_msg = restart_warp_only(modules)
+                            console.print(f"[{'green' if r_ok else 'red'}]{r_msg}[/{'green' if r_ok else 'red'}]")
+                elif ok and is_geo_running(state):
+                    offer_reload_singbox(modules, tunnel_mode="geo")
 
         elif ch == "geo_refresh":
-            if run_geo_setup_flow(modules, ask_sources=False):
-                offer_reload_singbox(get_active_modules(load_state()))
+            if run_geo_setup_flow(modules, ask_sources=False, ask_mode=False):
+                offer_reload_singbox(get_active_modules(load_state()), tunnel_mode="geo")
 
         elif ch == "geo_top":
             print_saved_geo_nodes()
@@ -361,6 +372,7 @@ def run_settings_menu() -> str:
         state = load_state()
         modules = get_active_modules(state)
         autostart_on = is_autostart_installed()
+        cur_geo_mode = str(state.get("geo_mode") or "smart")
         status_text = (
             f"Автозапуск: {'[green]Вкл[/green]' if autostart_on else '[dim]Выкл[/dim]'} | "
             f"Лог: [dim]{MAIN_LOG_FILE}[/dim]"
@@ -370,6 +382,7 @@ def run_settings_menu() -> str:
             title="Настройки:",
             options=[
                 ("autostart", f"Автозапуск ({'Вкл — обновить / выключить' if autostart_on else 'Выкл — установить'})"),
+                ("geo_mode", f"Режим Подписки (сейчас: {GEO_MODE_SHORT.get(cur_geo_mode, cur_geo_mode)})"),
                 ("update", "Обновление компонентов"),
                 ("manual", "Ручная настройка"),
                 ("other", "Другое"),
@@ -388,6 +401,9 @@ def run_settings_menu() -> str:
         if ch == "autostart":
             _run_autostart_menu()
 
+        elif ch == "geo_mode":
+            switch_geo_mode_flow()
+
         elif ch == "update":
             if not modules:
                 console.print("[yellow]Нет установленных модулей для обновления.[/yellow]")
@@ -398,7 +414,11 @@ def run_settings_menu() -> str:
                 download_selected_rulesets(state.get("warp_geosites") or ["russia_inside"], force=True,
                                            console=console)
             if "geo" in modules:
-                download_geo_rulesets(force=True, console=console)
+                gm = str(load_state().get("geo_mode") or "smart")
+                if gm in ("smart", "geo_only"):
+                    download_geo_rulesets(force=True, console=console)
+                if gm == "smart":
+                    download_ru_rulesets(force=True, console=console)
             console.print("[green][OK] Обновление компонентов завершено.[/green]")
 
         elif ch == "manual":

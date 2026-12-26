@@ -9,34 +9,108 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 from bench.geo_picker import run_geo_picker
-from config.settings import RULESETS_DIR, RUNTIME_DOMAINS_GEO, load_state, save_state
+from config.settings import GEO_OUTBOUNDS_FILE, RULESETS_DIR, RUNTIME_DOMAINS_GEO, load_state, save_state
 from core.orchestrator import (
+    get_active_tunnel,
     install_geo_updater_task,
+    is_autostart_installed,
+    is_geo_running,
     is_geo_updater_installed,
     is_warp_running,
     remove_geo_updater_task,
+    restart_geo_only,
     restart_singbox_only,
+    update_autostart_scripts_if_installed,
 )
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
-from core.updater import GEO_RULESETS
+from core.updater import (
+    GEO_RULESETS,
+    discover_bundle_paths,
+    download_geo_rulesets,
+    download_ru_rulesets,
+    download_selected_rulesets,
+)
 from modules.router_singbox import load_geo_outbounds_data, validate_singbox_config, write_singbox_config
 from modules.subscription import SUPPORTED_SCHEMES
 from ui.preflight import prepare_module_binaries
-from ui.shared import console, get_active_modules
+from ui.shared import (
+    GEO_MODE_LABELS,
+    GEO_MODE_SHORT,
+    console,
+    geo_mode_needs_ai_check,
+    get_active_modules,
+)
 
 
 def show_geo_warning() -> None:
     console.print(Panel(
-        "[bold yellow]ВАЖНО О МОДУЛЕ «ГЕОБЛОК / СВОЯ ПОДПИСКА»[/bold yellow]\n\n"
-        "• Через этот маршрут идут списки [bold]itdoginfo[/bold] ([cyan]geoblock.srs[/cyan] + [cyan]google_ai.srs[/cyan]) "
-        f"и ваш ручной файл [cyan]{RUNTIME_DOMAINS_GEO.name}[/cyan].\n"
-        "• Российские сайты, банки, Госуслуги и остальной интернет [bold]НЕ[/bold] проходят через эту подписку.\n"
-        "• Если вы используете [bold]публичную[/bold] бесплатную подписку — помните, что её выходными серверами "
-        "управляют неизвестные лица. Используйте на свой страх и риск; для важных аккаунтов лучше завести "
-        "отдельный аккаунт или использовать свой VPS.",
+        "[bold yellow]ВАЖНО О МОДУЛЕ «ПОДПИСКА (ДОБАВИТЬ СВОЮ КОНФИГУРАЦИЮ)»[/bold yellow]\n\n"
+        "• Подписка работает [bold]отдельно от WARP[/bold] (одновременно активен только один из двух).\n"
+        "• Если вы используете [bold]публичную[/bold] бесплатную подписку — её выходными серверами "
+        "управляют неизвестные лица. Для важных аккаунтов лучше выбирать режим «В. Только геоблок» "
+        "или использовать свой VPS.",
         title="[dim]ПРЕДУПРЕЖДЕНИЕ[/dim]",
         border_style="yellow",
     ))
+
+
+def select_geo_mode_menu(current: str | None = None, allow_cancel: bool = True) -> str | None:
+    """Ask user to pick one of 3 subscription routing modes (A / B / C)."""
+    cur_mode = current if current in ("full", "smart", "geo_only") else "smart"
+    default_idx = ("full", "smart", "geo_only").index(cur_mode)
+
+    options: list[tuple[str, str]] = [
+        ("full", GEO_MODE_LABELS["full"]),
+        ("smart", GEO_MODE_LABELS["smart"]),
+        ("geo_only", GEO_MODE_LABELS["geo_only"]),
+    ]
+    if allow_cancel:
+        options.append(("cancel", "Отмена"))
+
+    picked = select_menu(
+        title="Выберите режим работы Подписки:",
+        options=options,
+        default_index=default_idx,
+        console=console,
+        subtitle=(
+            "А: через VPN идёт весь трафик (кроме локальной сети), быстрый отбор серверов.\n"
+            "Б: сайты РФ напрямую, замедления и геоблок через VPN.\n"
+            "В: через VPN идут только сервисы с геоблоком (AI/Gemini и др.), остальное напрямую."
+        ),
+        allow_esc=allow_cancel,
+        esc_value="cancel" if allow_cancel else None,
+        box_title="РЕЖИМ ПОДПИСКИ",
+    )
+    if picked == "cancel":
+        return None
+    return picked
+
+
+def ensure_mode_rulesets(geo_mode: str, force: bool = False) -> None:
+    """Download rule-sets required by the chosen subscription routing mode."""
+    if geo_mode in ("smart", "geo_only"):
+        geo_rs, geo_warns = download_geo_rulesets(force=force, console=console)
+        if geo_rs:
+            console.print("  [green]Списки сервисов с геоблоком загружены.[/green]")
+        for w in geo_warns:
+            console.print(f"  [yellow]! {w}[/yellow]")
+
+    if geo_mode == "smart":
+        ru_rs, ru_warns = download_ru_rulesets(force=force, console=console)
+        if ru_rs:
+            console.print("  [green]Списки российских сайтов и сетей загружены.[/green]")
+        for w in ru_warns:
+            console.print(f"  [yellow]! {w}[/yellow]")
+
+        state = load_state()
+        rkn_ids = list(state.get("warp_geosites") or ["russia_inside"])
+        if not rkn_ids:
+            rkn_ids = ["russia_inside"]
+        rkn_rs, rkn_warns = download_selected_rulesets(rkn_ids, force=force, console=console)
+        if rkn_rs:
+            console.print("  [green]Списки заблокированных в РФ ресурсов загружены.[/green]")
+        for w in rkn_warns:
+            console.print(f"  [yellow]! {w}[/yellow]")
 
 
 def configure_geo_sources() -> bool:
@@ -64,7 +138,7 @@ def configure_geo_sources() -> bool:
         console=console,
         allow_esc=True,
         esc_value="cancel",
-        box_title="ГЕОБЛОК",
+        box_title="ПОДПИСКА",
     )
 
     if sub_choice == "cancel":
@@ -134,7 +208,7 @@ def print_saved_geo_nodes() -> None:
         console.print("[yellow]Список отобранных серверов пока пуст.[/yellow]")
         return
 
-    table = Table(title=f"Текущий топ-{len(meta)} серверов Геоблока", show_lines=False)
+    table = Table(title=f"Текущий топ-{len(meta)} серверов Подписки", show_lines=False)
     table.add_column("#", justify="right", style="dim")
     table.add_column("Протокол", style="cyan")
     table.add_column("Страна", justify="center")
@@ -158,55 +232,67 @@ def _geo_rulesets_status_text() -> str:
     for cid, _ in GEO_RULESETS:
         p = RULESETS_DIR / f"{cid}.srs"
         ok = p.exists() and p.stat().st_size > 32
-        parts.append(f"{cid}.srs: {'[green]OK[/green]' if ok else '[yellow]нет[/yellow]'}")
+        parts.append(f"{cid}: {'[green]OK[/green]' if ok else '[yellow]нет[/yellow]'}")
     return " | ".join(parts)
 
 
-def offer_reload_singbox(modules: list[str]) -> None:
+def offer_reload_singbox(modules: list[str], tunnel_mode: str | None = None) -> None:
     _, sb_alive, _ = is_warp_running()
     if sb_alive and confirm_menu(
             "Перезапустить sing-box.exe для применения новых серверов/правил (2–5 сек, FakeIP сохранится)?",
             default=True,
             console=console,
     ):
-        ok, msg = restart_singbox_only(modules)
+        mode = tunnel_mode or get_active_tunnel(load_state())
+        ok, msg = restart_singbox_only(modules, tunnel_mode=mode)
         console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
-        if ok:
+        if ok and mode == "geo":
             console.print(
-                "[dim]Подождите 10–15 сек, пока sing-box (urltest) выберет рабочий узел — статус виден в «Диагностика, логи».[/dim]"
+                "[dim]Подождите 10–15 сек, пока sing-box выберет лучший сервер — статус виден в «Диагностика, логи».[/dim]"
             )
 
 
-def run_geo_setup_flow(modules: list[str], ask_sources: bool = True) -> bool:
-    """Interactive setup & visible 3-stage filter for the 5th module."""
+def run_geo_setup_flow(modules: list[str], ask_sources: bool = True, ask_mode: bool = False) -> bool:
+    """Interactive setup & server selection for the standalone Subscription module."""
     prepare_module_binaries(["geo"], force=False)
     state = load_state()
-    has_sources = bool(str(state.get("geo_sub_url") or "").strip() or (state.get("geo_manual_links") or []))
 
+    if ask_mode:
+        chosen_mode = select_geo_mode_menu(str(state.get("geo_mode") or "smart"), allow_cancel=True)
+        if chosen_mode is None:
+            return False
+        state["geo_mode"] = chosen_mode
+        save_state(state)
+    else:
+        chosen_mode = str(state.get("geo_mode") or "smart")
+
+    ensure_mode_rulesets(chosen_mode, force=False)
+
+    has_sources = bool(str(state.get("geo_sub_url") or "").strip() or (state.get("geo_manual_links") or []))
     if ask_sources or not has_sources:
         if not configure_geo_sources():
             return False
 
-    ok, top, msg = run_geo_picker(console=console, save_on_success=True)
+    check_ai = geo_mode_needs_ai_check(chosen_mode)
+    ok, top, msg = run_geo_picker(console=console, save_on_success=True, check_geoblock=check_ai)
     console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
     if not ok or not top:
         return False
 
     st = load_state()
     cur_mods = get_active_modules(st)
-    for req in ("warp", "geo"):
-        if req not in cur_mods:
-            cur_mods.append(req)
+    if "geo" not in cur_mods:
+        cur_mods.append("geo")
     st["enabled_modules"] = cur_mods
-    st["geo_paused"] = False
+    st["geo_mode"] = chosen_mode
     save_state(st)
 
-    cfg_path = write_singbox_config(st, cur_mods)
+    cfg_path = write_singbox_config(st, cur_mods, tunnel_mode="geo")
     sb_ok, sb_msg = validate_singbox_config(cfg_path)
     if sb_ok:
-        console.print("[green][OK] Конфигурация sing-box с узлами Геоблока проверена успешно![/green]")
+        console.print("[green][OK] Конфигурация sing-box для Подписки проверена успешно![/green]")
         console.print(
-            "[dim]После запуска подождите 10–15 сек, пока urltest выберет лучший узел; для браузера может понадобиться перезагрузить вкладку.[/dim]"
+            f"[dim]Режим: {GEO_MODE_SHORT.get(chosen_mode, chosen_mode)}. После запуска подождите 10–15 сек.[/dim]"
         )
     else:
         console.print(f"[red]Ошибка проверки sing-box: {sb_msg}[/red]")
@@ -214,10 +300,58 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True) -> bool:
     return True
 
 
+def switch_geo_mode_flow() -> bool:
+    """Switch Subscription mode between A (full), B (smart), and C (geo_only)."""
+    state = load_state()
+    cur_mode = str(state.get("geo_mode") or "smart")
+    new_mode = select_geo_mode_menu(cur_mode, allow_cancel=True)
+    if new_mode is None or new_mode == cur_mode:
+        return False
+
+    state["geo_mode"] = new_mode
+    save_state(state)
+    console.print(f"[green][OK] Выбран режим: {GEO_MODE_LABELS.get(new_mode, new_mode)}[/green]")
+
+    ensure_mode_rulesets(new_mode, force=False)
+
+    # If switching to a mode requiring AI/captcha check and saved servers were NOT checked for AI:
+    need_ai = geo_mode_needs_ai_check(new_mode)
+    already_checked_ai = bool(state.get("geo_last_checked_ai", False))
+    has_sources = bool(str(state.get("geo_sub_url") or "").strip() or (state.get("geo_manual_links") or []))
+    if need_ai and not already_checked_ai and has_sources:
+        console.print(
+            "[yellow][!] Ранее серверы отбирались БЕЗ проверки геоблока AI Studio и капчи Gemini.[/yellow]"
+        )
+        if confirm_menu("Перепрогнать отбор серверов с проверкой AI/геоблока прямо сейчас?", default=True,
+                        console=console):
+            ok, top, msg = run_geo_picker(console=console, save_on_success=True, check_geoblock=True)
+            console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
+
+    fresh = load_state()
+    mods = get_active_modules(fresh)
+    if GEO_OUTBOUNDS_FILE.exists():
+        cfg_path = write_singbox_config(fresh, mods, tunnel_mode="geo")
+        sb_ok, sb_msg = validate_singbox_config(cfg_path)
+        if not sb_ok:
+            console.print(f"[red]Ошибка проверки sing-box: {sb_msg}[/red]")
+            return False
+
+        if is_autostart_installed():
+            update_autostart_scripts_if_installed(discover_bundle_paths(), mods)
+
+        if is_geo_running(fresh):
+            r_ok, r_msg = restart_geo_only(mods)
+            console.print(f"[{'green' if r_ok else 'red'}]{r_msg}[/{'green' if r_ok else 'red'}]")
+        else:
+            console.print("[dim]Новый режим сохранён и применится при следующем включении Подписки.[/dim]")
+    return True
+
+
 def handle_geo_settings_submenu() -> None:
     while True:
         state = load_state()
         modules = get_active_modules(state)
+        cur_mode = str(state.get("geo_mode") or "smart")
         has_url = bool(str(state.get("geo_sub_url") or "").strip())
         manual_cnt = len(state.get("geo_manual_links") or [])
         last_ts = float(state.get("geo_last_updated") or 0.0)
@@ -227,40 +361,44 @@ def handle_geo_settings_submenu() -> None:
         task_on = is_geo_updater_installed()
 
         sub = select_menu(
-            title="Настройки Геоблока / Своей подписки:",
+            title="Настройки Подписки:",
             options=[
+                ("mode", f"Переключить режим (сейчас: {GEO_MODE_SHORT.get(cur_mode, cur_mode)})"),
                 ("sources", "Задать / изменить ссылку подписки или ручные ключи"),
-                ("refresh", "Обновить подписку и прогнать 3-этапный фильтр прямо сейчас"),
+                ("refresh", "Обновить подписку и переотобрать серверы прямо сейчас"),
                 ("show_top", f"Показать текущий топ-{ok_cnt} серверов (без секретов)"),
-                ("edit_domains", f"Открыть ручной список {RUNTIME_DOMAINS_GEO.name} в Блокноте и пересобрать sing-box"),
+                ("edit_domains", f"Открыть ручной список {RUNTIME_DOMAINS_GEO.name} в Блокноте"),
                 ("toggle_task", f"Автообновление (каждый час + 0 живых): {'Выключить' if task_on else 'Включить'}"),
                 ("back", "Назад"),
             ],
-            default_index=1 if (has_url or manual_cnt) else 0,
+            default_index=0,
             console=console,
             subtitle=(
                 f"Источник: {'URL подписки' if has_url else (f'ручные ({manual_cnt})' if manual_cnt else 'не задан')} | "
                 f"Узлов: [cyan]{ok_cnt}/{tot_cnt}[/cyan] | Обновлено: {last_str}\n"
-                f"Автосписки itdoginfo: {_geo_rulesets_status_text()} | "
+                f"Списки геоблока: {_geo_rulesets_status_text()} | "
                 f"Автообновление: {'[green]Вкл[/green]' if task_on else '[dim]Выкл[/dim]'}"
             ),
             allow_esc=True,
             esc_value="back",
-            box_title="ГЕОБЛОК",
+            box_title="ПОДПИСКА",
         )
 
         if sub == "back":
             return
 
-        if sub == "sources":
+        if sub == "mode":
+            switch_geo_mode_flow()
+
+        elif sub == "sources":
             if configure_geo_sources():
-                if confirm_menu("Сразу прогнать 3-этапный отбор серверов?", default=True, console=console):
-                    if run_geo_setup_flow(modules, ask_sources=False):
-                        offer_reload_singbox(get_active_modules(load_state()))
+                if confirm_menu("Сразу прогнать отбор серверов?", default=True, console=console):
+                    if run_geo_setup_flow(modules, ask_sources=False, ask_mode=False):
+                        offer_reload_singbox(get_active_modules(load_state()), tunnel_mode="geo")
 
         elif sub == "refresh":
-            if run_geo_setup_flow(modules, ask_sources=False):
-                offer_reload_singbox(get_active_modules(load_state()))
+            if run_geo_setup_flow(modules, ask_sources=False, ask_mode=False):
+                offer_reload_singbox(get_active_modules(load_state()), tunnel_mode="geo")
 
         elif sub == "show_top":
             print_saved_geo_nodes()
@@ -273,11 +411,12 @@ def handle_geo_settings_submenu() -> None:
                             "Отредактируйте файл в Блокноте, сохраните и нажмите Enter для пересборки sing-box...")
                 fresh_state = load_state()
                 fresh_mods = get_active_modules(fresh_state)
-                cfg_path = write_singbox_config(fresh_state, fresh_mods)
-                ok, msg = validate_singbox_config(cfg_path)
-                console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
-                if ok:
-                    offer_reload_singbox(fresh_mods)
+                if GEO_OUTBOUNDS_FILE.exists():
+                    cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode="geo")
+                    ok, msg = validate_singbox_config(cfg_path)
+                    console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
+                    if ok and is_geo_running(fresh_state):
+                        offer_reload_singbox(fresh_mods, tunnel_mode="geo")
             except Exception as exc:
                 console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")
 

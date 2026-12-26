@@ -223,6 +223,39 @@ def _check_response_google_block(resp: httpx.Response) -> str:
     return ""
 
 
+def _probe_country_only(item: GeoNodeResult, blacklist: set[str]) -> GeoNodeResult:
+    """Fast country check for full-VPN mode (skips AI Studio & Gemini captcha probes)."""
+    proxy_url = f"socks5://127.0.0.1:{item.port}"
+    try:
+        with httpx.Client(
+                proxy=proxy_url,
+                timeout=httpx.Timeout(GEO_CHECK_TIMEOUT_SEC),
+                trust_env=False,
+                follow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        ) as client:
+            tr = client.get("https://cloudflare.com/cdn-cgi/trace")
+            loc = ""
+            if tr.status_code == 200:
+                for line in tr.text.splitlines():
+                    if line.startswith("loc="):
+                        loc = line.split("=", 1)[1].strip().upper()
+                        break
+            if not loc:
+                item.geo_reason = "не определена страна"
+                return item
+            item.country = loc
+            if loc in blacklist:
+                item.geo_reason = f"чёрный список ({loc})"
+                return item
+            item.geo_ok = True
+            item.geo_reason = "OK"
+            return item
+    except Exception as exc:
+        item.geo_reason = f"ошибка ({type(exc).__name__})"
+        return item
+
+
 def _probe_geoblock(item: GeoNodeResult, blacklist: set[str]) -> GeoNodeResult:
     proxy_url = f"socks5://127.0.0.1:{item.port}"
     try:
@@ -469,12 +502,13 @@ def run_geo_picker(
         manual_links: list[str] | None = None,
         console: Console | None = None,
         save_on_success: bool = True,
+        check_geoblock: bool = True,
 ) -> tuple[bool, list[GeoNodeResult], str]:
     """
     Download & parse subscription/keys, then run 3 GLOBAL parallel stages across all nodes:
       1) Ping ALL nodes (generate_204, timeout 5s)
-      2) Geoblock ALL ping survivors (country + AI Studio available-regions + Gemini /sorry/ captcha)
-      3) Download speed ALL geo survivors (~1 MB)
+      2) Country check (and if check_geoblock=True: AI Studio available-regions + Gemini /sorry/ captcha)
+      3) Download speed ALL survivors (~1 MB)
     Saves top-15 winners atomically to geo_outbounds.json.
     """
     if not SINGBOX_EXE.exists():
@@ -547,13 +581,19 @@ def run_geo_picker(
                 f"[bold]Итого Этап 1 (Пинг):[/bold] живых [green]{len(ping_survivors)}[/green] из {len(all_items)}."
             )
 
-        # Global Stage 2: Geoblock + AI Studio available-regions + Gemini /sorry/ captcha
+        # Global Stage 2: Country check (+ optional AI Studio / Gemini captcha check)
         if ping_survivors:
             if console:
-                console.print(
-                    f"\n[cyan]Этап 2/3: Проверка геоблока, AI Studio и капчи Gemini ({len(ping_survivors)} узлов, "
-                    f"исключаем {', '.join(sorted(blacklist))})...[/cyan]"
-                )
+                if check_geoblock:
+                    console.print(
+                        f"\n[cyan]Этап 2/3: Проверка страны, AI Studio и капчи Gemini ({len(ping_survivors)} узлов, "
+                        f"исключаем {', '.join(sorted(blacklist))})...[/cyan]"
+                    )
+                else:
+                    console.print(
+                        f"\n[cyan]Этап 2/3: Быстрая проверка страны ({len(ping_survivors)} узлов, "
+                        f"исключаем {', '.join(sorted(blacklist))}; проверка AI/капчи пропущена)...[/cyan]"
+                    )
 
             def _on_geo(idx: int, total: int, res: GeoNodeResult) -> None:
                 if console:
@@ -567,24 +607,30 @@ def run_geo_picker(
                         )
                     )
 
+            stage2_fn = (
+                (lambda it: _probe_geoblock(it, blacklist))
+                if check_geoblock
+                else (lambda it: _probe_country_only(it, blacklist))
+            )
             geo_results, pruned2 = _run_stage_over_chunks(
                 stage_tag="geo",
                 items=ping_survivors,
                 bind_if=bind_if,
                 tmp_dir=tmp_dir,
                 max_workers=MAX_WORKERS,
-                worker_fn=lambda it: _probe_geoblock(it, blacklist),
+                worker_fn=stage2_fn,
                 on_result=_on_geo,
                 console=console,
             )
             total_pruned += pruned2
             geo_survivors = [r for r in geo_results if r.geo_ok]
+            stage2_title = "Геоблок/капча" if check_geoblock else "Страна"
             if console:
                 console.print(
-                    f"[bold]Итого Этап 2 (Геоблок/капча):[/bold] прошли [green]{len(geo_survivors)}[/green] из {len(ping_survivors)}."
+                    f"[bold]Итого Этап 2 ({stage2_title}):[/bold] прошли [green]{len(geo_survivors)}[/green] из {len(ping_survivors)}."
                 )
 
-        # Global Stage 3: Speed test (~1 MB) on ALL geo survivors
+        # Global Stage 3: Speed test (~1 MB) on ALL survivors
         if geo_survivors:
             if console:
                 console.print(
@@ -626,15 +672,20 @@ def run_geo_picker(
     top = speed_winners[:TOP_GEO_NODES]
 
     logger.info(
-        "Geo filter done: parsed=%d pruned=%d ping_ok=%d geo_ok=%d speed_ok=%d saved_top=%d",
-        len(parsed.nodes), total_pruned, len(ping_survivors), len(geo_survivors), len(speed_winners), len(top),
+        "Geo filter done (check_ai=%s): parsed=%d pruned=%d ping_ok=%d geo_ok=%d speed_ok=%d saved_top=%d",
+        check_geoblock, len(parsed.nodes), total_pruned, len(ping_survivors), len(geo_survivors), len(speed_winners),
+        len(top),
     )
 
     if console:
         console.print()
         if top:
-            table = Table(title=f"Топ-{len(top)} серверов для Геоблока (AI Studio / Gemini / OpenAI / Claude)",
-                          show_lines=False)
+            table_title = (
+                f"Топ-{len(top)} серверов (AI / Геоблок проверены)"
+                if check_geoblock
+                else f"Топ-{len(top)} быстрых серверов подписки"
+            )
+            table = Table(title=table_title, show_lines=False)
             table.add_column("#", justify="right", style="dim")
             table.add_column("Протокол", style="cyan")
             table.add_column("Страна", justify="center")
@@ -655,7 +706,8 @@ def run_geo_picker(
             console.print("[yellow][!] Ни один сервер не прошёл все 3 этапа проверки.[/yellow]")
 
     if not top:
-        return False, [], f"Ни один сервер не прошёл отбор (живых: {len(ping_survivors)}, геоблок/капча OK: {len(geo_survivors)})."
+        stage2_lbl = "геоблок/капча OK" if check_geoblock else "страна OK"
+        return False, [], f"Ни один сервер не прошёл отбор (живых: {len(ping_survivors)}, {stage2_lbl}: {len(geo_survivors)})."
 
     if save_on_success:
         _save_geo_outbounds_atomic(top)
@@ -663,6 +715,8 @@ def run_geo_picker(
         st["geo_last_updated"] = time.time()
         st["geo_last_ok_count"] = len(top)
         st["geo_last_total_count"] = len(parsed.nodes)
+        st["geo_last_checked_ai"] = bool(check_geoblock)
         save_state(st)
 
-    return True, top, f"Отобрано топ-{len(top)} быстрых серверов (живых: {len(ping_survivors)}, геоблок/капча OK: {len(geo_survivors)})."
+    stage2_lbl = "геоблок/капча OK" if check_geoblock else "страна OK"
+    return True, top, f"Отобрано топ-{len(top)} быстрых серверов (живых: {len(ping_survivors)}, {stage2_lbl}: {len(geo_survivors)})."
