@@ -52,7 +52,7 @@ VPN_SERVICE_MAP = {
 }
 
 FOREIGN_TUN_REGEX = re.compile(
-    r"\b(tun\d*|utun\d*|wintun|wireguard|openvpn|amnezia|happ|sing-tun|nekobox|cloudflarewarp|warp)\b"
+    r"\b(tun\d*|utun\d*|wintun|wireguard|openvpn|amneziavpn|amnezia|happ|sing-tun|nekobox|cloudflarewarp|warp)\b"
     r"|tap-windows|wintun\s+userspace|vpn",
     re.IGNORECASE,
 )
@@ -61,6 +61,9 @@ IGNORED_ADAPTER_REGEX = re.compile(
     r"hyper-v|vethernet|vmware|virtualbox|loopback|bluetooth|teredo|isatap|wan miniport|kernel debug",
     re.IGNORECASE,
 )
+
+_SPLIT_HALF_PREFIXES = {"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
+_ZERO_DEFAULT_PREFIXES = {"0.0.0.0/0", "::/0"}
 
 
 @dataclass
@@ -87,23 +90,74 @@ def _is_inside_app_dir(exe_path: str) -> bool:
         return False
 
 
+def _collect_winning_default_route_ifs(
+        routes: list[dict],
+        up_if_indices: set[int],
+) -> set[int]:
+    """
+    Return InterfaceIndex values of UP adapters that actually capture internet traffic:
+    - any adapter with split-half routes (0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1), OR
+    - an adapter whose 0.0.0.0/0 or ::/0 route has the lowest total metric (RouteMetric + InterfaceMetric)
+      and RouteMetric < 1000 (ignores dummy high-metric routes like Radmin VPN's 9256).
+    """
+    winning_ifs: set[int] = set()
+    zero_candidates: list[tuple[int, str, int, int]] = []
+    min_metric_by_family: dict[str, int] = {}
+
+    for r in routes:
+        if not isinstance(r, dict):
+            continue
+        try:
+            if_idx = int(r.get("InterfaceIndex"))
+        except (TypeError, ValueError):
+            continue
+        if if_idx not in up_if_indices:
+            continue
+
+        prefix = str(r.get("DestinationPrefix") or "").strip()
+        if prefix in _SPLIT_HALF_PREFIXES:
+            winning_ifs.add(if_idx)
+            continue
+
+        if prefix in _ZERO_DEFAULT_PREFIXES:
+            family = "ipv4" if "." in prefix else "ipv6"
+            try:
+                route_metric = int(r.get("RouteMetric") or 0)
+            except (TypeError, ValueError):
+                route_metric = 0
+            try:
+                iface_metric = int(r.get("InterfaceMetric") or 0)
+            except (TypeError, ValueError):
+                iface_metric = 0
+            effective = route_metric + iface_metric
+            zero_candidates.append((if_idx, family, route_metric, effective))
+            if family not in min_metric_by_family or effective < min_metric_by_family[family]:
+                min_metric_by_family[family] = effective
+
+    for if_idx, family, route_metric, effective in zero_candidates:
+        if route_metric < 1000 and effective <= min_metric_by_family.get(family, effective):
+            winning_ifs.add(if_idx)
+
+    return winning_ifs
+
+
 def get_active_foreign_tun_adapters(
         own_adapter_name: str = "kalitka-tun",
         only_default_route: bool = False,
 ) -> list[tuple[str, str]]:
     """
     Detect currently UP foreign VPN/TUN network adapters (ignoring our own kalitka-tun).
-    When only_default_route=True, ignores idle or split-tunnel adapters (e.g. local OpenVPN/WireGuard
-    between two PCs) that do NOT have a default internet route (0.0.0.0/0, 0.0.0.0/1, 128.0.0.1/1, ::/0, etc.).
+    When only_default_route=True, ignores idle, split-tunnel (e.g. local OpenVPN/WireGuard),
+    and high-metric virtual LAN adapters (e.g. Radmin VPN) that do not actually win internet routing.
     """
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
         "$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
         "Select-Object Name,InterfaceDescription,InterfaceIndex);"
         "$defaultPrefixes = @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1');"
-        "$routeIfs = @(Get-NetRoute | Where-Object { $defaultPrefixes -contains $_.DestinationPrefix } | "
-        "Select-Object -ExpandProperty InterfaceIndex -Unique);"
-        "@{adapters=$adapters; routeIfs=$routeIfs} | ConvertTo-Json -Compress"
+        "$routes = @(Get-NetRoute | Where-Object { $defaultPrefixes -contains $_.DestinationPrefix } | "
+        "Select-Object InterfaceIndex,DestinationPrefix,RouteMetric,InterfaceMetric);"
+        "@{adapters=$adapters; routes=$routes} | ConvertTo-Json -Compress"
     )
     found: list[tuple[str, str]] = []
     try:
@@ -126,15 +180,21 @@ def get_active_foreign_tun_adapters(
         if isinstance(adapters, dict):
             adapters = [adapters]
 
-        raw_route_ifs = parsed.get("routeIfs") or []
-        if isinstance(raw_route_ifs, (int, str)):
-            raw_route_ifs = [raw_route_ifs]
-        default_route_if_indices: set[int] = set()
-        for idx_val in raw_route_ifs:
+        up_if_indices: set[int] = set()
+        for item in adapters:
+            if not isinstance(item, dict):
+                continue
             try:
-                default_route_if_indices.add(int(idx_val))
+                up_if_indices.add(int(item.get("InterfaceIndex")))
             except (TypeError, ValueError):
                 pass
+
+        default_route_if_indices: set[int] = set()
+        if only_default_route:
+            routes = parsed.get("routes") or []
+            if isinstance(routes, dict):
+                routes = [routes]
+            default_route_if_indices = _collect_winning_default_route_ifs(routes, up_if_indices)
 
         own_low = own_adapter_name.lower()
         for item in adapters:
@@ -157,7 +217,7 @@ def get_active_foreign_tun_adapters(
                     if_idx = -1
                 if if_idx not in default_route_if_indices:
                     logger.debug(
-                        "Skipping non-internet/split-tunnel VPN adapter '%s' (%s, ifIndex=%s)",
+                        "Skipping non-internet/split-tunnel/high-metric VPN adapter '%s' (%s, ifIndex=%s)",
                         name, desc, if_idx,
                     )
                     continue
