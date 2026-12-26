@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import os
+import select
+import shutil
 import subprocess
 import sys
 from typing import Sequence
@@ -13,17 +15,119 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.text import Text
 
+from core.platform_utils import IS_LINUX, IS_WINDOWS, open_url_in_user_session, run_as_real_user
+
 logger = logging.getLogger(__name__)
 
 
-def _flush_msvcrt() -> None:
-    try:
-        import msvcrt
+def _flush_input() -> None:
+    if IS_WINDOWS:
+        try:
+            import msvcrt
 
-        while msvcrt.kbhit():
-            msvcrt.getwch()
-    except Exception:
-        pass
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        except Exception:
+            pass
+    elif IS_LINUX:
+        try:
+            import termios
+
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        except Exception:
+            pass
+
+
+def _read_key_windows() -> str:
+    import msvcrt
+
+    ch = msvcrt.getwch()
+    if ch in ("\x00", "\xe0"):
+        ext = msvcrt.getwch()
+        return {
+            "H": "UP",
+            "P": "DOWN",
+            "K": "LEFT",
+            "M": "RIGHT",
+        }.get(ext, "OTHER")
+    if ch in ("\r", "\n"):
+        return "ENTER"
+    if ch == "\x1b":
+        return "ESC"
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    return ch
+
+
+def _read_key_linux() -> str:
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        b1 = os.read(fd, 1)
+        if not b1 or b1 == b"\x03":
+            raise KeyboardInterrupt
+        if b1 == b"\x1b":
+            if select.select([fd], [], [], 0.05)[0]:
+                seq = os.read(fd, 8)
+                if seq.startswith((b"[A", b"OA")):
+                    return "UP"
+                if seq.startswith((b"[B", b"OB")):
+                    return "DOWN"
+                if seq.startswith((b"[C", b"OC")):
+                    return "RIGHT"
+                if seq.startswith((b"[D", b"OD")):
+                    return "LEFT"
+                return "OTHER"
+            return "ESC"
+        if b1 in (b"\r", b"\n"):
+            return "ENTER"
+
+        code = b1[0]
+        extra = 0
+        if 0xC0 <= code <= 0xDF:
+            extra = 1
+        elif 0xE0 <= code <= 0xEF:
+            extra = 2
+        elif 0xF0 <= code <= 0xF7:
+            extra = 3
+        raw = b1
+        for _ in range(extra):
+            if select.select([fd], [], [], 0.02)[0]:
+                raw += os.read(fd, 1)
+        return raw.decode("utf-8", errors="ignore") or "OTHER"
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+
+def _read_key() -> str:
+    if IS_WINDOWS:
+        return _read_key_windows()
+    if IS_LINUX:
+        return _read_key_linux()
+    raise NotImplementedError("Unsupported terminal input OS")
+
+
+def _can_use_tui() -> bool:
+    if not sys.stdin.isatty():
+        return False
+    if IS_WINDOWS:
+        try:
+            import msvcrt  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    if IS_LINUX:
+        try:
+            import termios  # noqa: F401
+            import tty  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    return False
 
 
 def _append_markup_line(body: Text, text: str, base_style: str = "dim") -> None:
@@ -43,19 +147,14 @@ def select_menu(
         esc_value: str | None = None,
         box_title: str = "МЕНЮ",
 ) -> str:
-    """Single-choice arrow-key menu using msvcrt + rich.live (question/title rendered INSIDE panel)."""
+    """Single-choice arrow-key menu using msvcrt/termios + rich.live (title rendered INSIDE panel)."""
     con = console or Console()
     if not options:
         raise ValueError("select_menu requires at least one option")
 
     cursor = max(0, min(default_index, len(options) - 1))
 
-    if sys.platform != "win32" or not sys.stdin.isatty():
-        return _fallback_select(title, options, cursor, con, subtitle)
-
-    try:
-        import msvcrt
-    except ImportError:
+    if not _can_use_tui():
         return _fallback_select(title, options, cursor, con, subtitle)
 
     def _render() -> Panel:
@@ -89,39 +188,35 @@ def select_menu(
         panel_border_title = f"[dim]{box_title}[/dim]" if box_title else None
         return Panel(body, title=panel_border_title, border_style="cyan", padding=(1, 2))
 
-    _flush_msvcrt()
+    _flush_input()
     chosen_id: str | None = None
     chosen_label = ""
 
     with Live(_render(), console=con, auto_refresh=False, transient=True) as live:
         while True:
-            ch = msvcrt.getwch()
-            if ch in ("\x00", "\xe0"):
-                ext = msvcrt.getwch()
-                if ext == "H":
-                    cursor = (cursor - 1) % len(options)
-                elif ext == "P":
-                    cursor = (cursor + 1) % len(options)
-            elif ch in ("\r", "\n"):
+            key = _read_key()
+            if key == "UP":
+                cursor = (cursor - 1) % len(options)
+            elif key == "DOWN":
+                cursor = (cursor + 1) % len(options)
+            elif key == "ENTER":
                 chosen_id, chosen_label = options[cursor]
                 break
-            elif ch.isdigit() and 1 <= int(ch) <= min(9, len(options)):
-                cursor = int(ch) - 1
+            elif key.isdigit() and 1 <= int(key) <= min(9, len(options)):
+                cursor = int(key) - 1
                 chosen_id, chosen_label = options[cursor]
                 break
-            elif ch == "0":
+            elif key == "0":
                 for opt_id, opt_label in options:
                     if opt_id in ("0", "exit", "back", "home"):
                         chosen_id, chosen_label = opt_id, opt_label
                         break
                 if chosen_id is not None:
                     break
-            elif ch == "\x1b" and allow_esc and esc_value is not None:
+            elif key == "ESC" and allow_esc and esc_value is not None:
                 chosen_id = esc_value
                 chosen_label = "Назад"
                 break
-            elif ch == "\x03":
-                raise KeyboardInterrupt
 
             live.update(_render(), refresh=True)
 
@@ -158,13 +253,7 @@ def confirm_menu(
     opts = [("yes", "Да"), ("no", "Нет")]
     default_idx = 0 if default else 1
 
-    if sys.platform != "win32" or not sys.stdin.isatty():
-        ans = Prompt.ask(title, choices=["y", "n"], default="y" if default else "n")
-        return ans == "y"
-
-    try:
-        import msvcrt
-    except ImportError:
+    if not _can_use_tui():
         ans = Prompt.ask(title, choices=["y", "n"], default="y" if default else "n")
         return ans == "y"
 
@@ -195,30 +284,26 @@ def confirm_menu(
         panel_border_title = f"[dim]{box_title}[/dim]" if box_title else None
         return Panel(body, title=panel_border_title, border_style="cyan", padding=(1, 2))
 
-    _flush_msvcrt()
+    _flush_input()
     result = default
 
     with Live(_render(), console=con, auto_refresh=False, transient=True) as live:
         while True:
-            ch = msvcrt.getwch()
-            if ch in ("\x00", "\xe0"):
-                ext = msvcrt.getwch()
-                if ext in ("H", "P", "K", "M"):
-                    cursor = 1 - cursor
-            elif ch in ("\r", "\n"):
+            key = _read_key()
+            if key in ("UP", "DOWN", "LEFT", "RIGHT"):
+                cursor = 1 - cursor
+            elif key == "ENTER":
                 result = cursor == 0
                 break
-            elif ch.lower() in ("y", "д", "н", "1"):
+            elif key.lower() in ("y", "д", "1"):
                 result = True
                 break
-            elif ch.lower() in ("n", "т", "2"):
+            elif key.lower() in ("n", "н", "т", "2"):
                 result = False
                 break
-            elif ch == "\x1b":
+            elif key == "ESC":
                 result = False
                 break
-            elif ch == "\x03":
-                raise KeyboardInterrupt
             live.update(_render(), refresh=True)
 
     color = "green" if result else "yellow"
@@ -229,21 +314,21 @@ def confirm_menu(
 def pause_enter(console: Console | None = None, text: str = "Нажмите Enter для продолжения...") -> None:
     con = console or Console()
     con.print(f"\n[dim]{escape(text)}[/dim]")
-    try:
-        import msvcrt
-
-        _flush_msvcrt()
-        while True:
-            ch = msvcrt.getwch()
-            if ch in ("\r", "\n", " ", "\x1b"):
-                break
-            if ch == "\x03":
-                raise KeyboardInterrupt
-    except Exception:
+    if _can_use_tui():
         try:
-            input()
-        except EOFError:
+            _flush_input()
+            while True:
+                key = _read_key()
+                if key in ("ENTER", " ", "ESC"):
+                    return
+        except KeyboardInterrupt:
+            raise
+        except Exception:
             pass
+    try:
+        input()
+    except EOFError:
+        pass
 
 
 def checkbox_menu(
@@ -256,7 +341,7 @@ def checkbox_menu(
         box_title: str = "МЕНЮ",
 ) -> list[str]:
     """
-    Interactive checkbox menu using built-in Windows msvcrt + rich.live (title rendered INSIDE panel).
+    Interactive checkbox menu using built-in msvcrt/termios + rich.live (title rendered INSIDE panel).
     Controls: Up/Down arrows, Space (toggle), A (toggle all), Enter (confirm), Esc (keep initial).
     """
     con = console or Console()
@@ -266,12 +351,7 @@ def checkbox_menu(
     if not options:
         return []
 
-    if sys.platform != "win32" or not sys.stdin.isatty():
-        return _fallback_numbered_checkbox(title, options, selected, con, subtitle, require_one)
-
-    try:
-        import msvcrt
-    except ImportError:
+    if not _can_use_tui():
         return _fallback_numbered_checkbox(title, options, selected, con, subtitle, require_one)
 
     cursor = 0
@@ -319,48 +399,44 @@ def checkbox_menu(
         panel_border_title = f"[dim]{box_title}[/dim]" if box_title else None
         return Panel(body, title=panel_border_title, border_style="cyan", padding=(1, 2))
 
-    _flush_msvcrt()
+    _flush_input()
 
     with Live(_render(), console=con, auto_refresh=False, transient=True) as live:
         while True:
-            ch = msvcrt.getwch()
+            key = _read_key()
             notice = ""
 
-            if ch in ("\x00", "\xe0"):
-                ext = msvcrt.getwch()
-                if ext == "H":
-                    cursor = (cursor - 1) % len(options)
-                elif ext == "P":
-                    cursor = (cursor + 1) % len(options)
-            elif ch == " ":
+            if key == "UP":
+                cursor = (cursor - 1) % len(options)
+            elif key == "DOWN":
+                cursor = (cursor + 1) % len(options)
+            elif key == " ":
                 opt_id = options[cursor][0]
                 if opt_id in selected:
                     selected.remove(opt_id)
                 else:
                     selected.add(opt_id)
-            elif ch.lower() in ("a", "ф"):
+            elif key.lower() in ("a", "ф"):
                 if len(selected) == len(options):
                     selected.clear()
                 else:
                     selected = {opt_id for opt_id, _ in options}
-            elif ch.isdigit() and 1 <= int(ch) <= min(9, len(options)):
-                idx = int(ch) - 1
+            elif key.isdigit() and 1 <= int(key) <= min(9, len(options)):
+                idx = int(key) - 1
                 cursor = idx
                 opt_id = options[idx][0]
                 if opt_id in selected:
                     selected.remove(opt_id)
                 else:
                     selected.add(opt_id)
-            elif ch in ("\r", "\n"):
+            elif key == "ENTER":
                 if require_one and not selected:
                     notice = "Выберите хотя бы один пункт (Пробел)."
                 else:
                     break
-            elif ch == "\x1b":
+            elif key == "ESC":
                 con.print(f"[dim]{escape(title)}:[/dim] [yellow]без изменений[/yellow]")
                 return initial
-            elif ch == "\x03":
-                raise KeyboardInterrupt
 
             live.update(_render(), refresh=True)
 
@@ -400,22 +476,35 @@ def _fallback_numbered_checkbox(
 
 
 def copy_to_clipboard(text: str) -> bool:
-    try:
-        escaped = text.replace("'", "''")
-        res = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", f"Set-Clipboard -Value '{escaped}'"],
-            capture_output=True,
-            timeout=5,
-        )
-        if res.returncode == 0:
-            return True
-    except Exception as exc:
-        logger.debug("Set-Clipboard failed: %s", exc)
-    try:
-        res = subprocess.run(["clip.exe"], input=text.encode("utf-16-le"), capture_output=True, timeout=5)
-        return res.returncode == 0
-    except Exception:
-        return False
+    if IS_WINDOWS:
+        try:
+            escaped = text.replace("'", "''")
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", f"Set-Clipboard -Value '{escaped}'"],
+                capture_output=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception as exc:
+            logger.debug("Set-Clipboard failed: %s", exc)
+        try:
+            res = subprocess.run(["clip.exe"], input=text.encode("utf-16-le"), capture_output=True, timeout=5)
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    if IS_LINUX:
+        payload = text.encode("utf-8")
+        for cmd in (
+                ["wl-copy"],
+                ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"],
+        ):
+            if shutil.which(cmd[0]):
+                if run_as_real_user(cmd, input_bytes=payload, timeout=4.0):
+                    return True
+    return False
 
 
 def offer_open_tg_link(link: str, console: Console, delay_sec: float = 0.0) -> None:
@@ -424,32 +513,39 @@ def offer_open_tg_link(link: str, console: Console, delay_sec: float = 0.0) -> N
     copied_note = " (уже скопирована в буфер обмена)" if copied else ""
     console.print(Panel(
         f"[bold yellow]{link}[/bold yellow]\n"
-        f"[dim]Ссылка для Telegram{copied_note}. Без WARP звонки не работают.[/dim]",
+        f"[dim]Ссылка для Telegram{copied_note}. Для звонков нужен WARP или Подписка (режим А/Б).[/dim]",
         title="[dim]TELEGRAM[/dim]",
         border_style="green",
     ))
 
     if confirm_menu("Открыть ссылку прокси в Telegram сейчас?", default=True, console=console):
-        try:
-            if delay_sec > 0:
-                ms = int(delay_sec * 1000)
-                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.Popen(
-                    [
-                        "powershell.exe",
-                        "-NoProfile",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-Command",
-                        f"Start-Sleep -Milliseconds {ms}; Start-Process '{link}'",
-                    ],
-                    creationflags=flags,
-                    close_fds=True,
-                )
+        if IS_WINDOWS:
+            try:
+                if delay_sec > 0:
+                    ms = int(delay_sec * 1000)
+                    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.Popen(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            f"Start-Sleep -Milliseconds {ms}; Start-Process '{link}'",
+                        ],
+                        creationflags=flags,
+                        close_fds=True,
+                    )
+                else:
+                    os.startfile(link)
+                console.print("[cyan]Открываю панель подключения прокси в Telegram...[/cyan]")
+            except Exception as exc:
+                logger.warning("Failed to open Telegram link: %s", exc)
+                console.print(
+                    "[yellow]Не удалось открыть автоматически — вставьте ссылку из буфера в Telegram вручную.[/yellow]")
+        elif IS_LINUX:
+            if open_url_in_user_session(link):
+                console.print("[cyan]Открываю панель подключения прокси в Telegram...[/cyan]")
             else:
-                os.startfile(link)
-            console.print("[cyan]Открываю панель подключения прокси в Telegram...[/cyan]")
-        except Exception as exc:
-            logger.warning("Failed to open Telegram link: %s", exc)
-            console.print(
-                "[yellow]Не удалось открыть автоматически — вставьте ссылку из буфера в Telegram вручную.[/yellow]")
+                console.print(
+                    "[yellow]Не удалось открыть автоматически (нет GUI или xdg-open) — вставьте ссылку выше в Telegram вручную.[/yellow]")

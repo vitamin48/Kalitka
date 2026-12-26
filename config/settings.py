@@ -5,22 +5,27 @@ import json
 import logging
 import os
 import platform
+import shutil
 import sys
 import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from core.platform_utils import IS_LINUX, IS_WINDOWS, get_normalized_arch
+
 APP_NAME = "Kalitka"
 SERVICE_NAME = "Kalitka"
 SERVICE_DISPLAY_NAME = "Kalitka DPI Bypass"
-SERVICE_DESCRIPTION = "YouTube & Discord DPI bypass powered by bol-van/zapret2 (winws2)"
+SERVICE_DESCRIPTION = "YouTube & Discord DPI bypass powered by bol-van/zapret2"
 AUTOSTART_TASK_NAME = "KalitkaCombine"
 GEO_TASK_NAME = "KalitkaGeoUpdater"
 
 BUNDLE_REPO = "bol-van/zapret-win-bundle"
 BUNDLE_COMMIT_API = f"https://api.github.com/repos/{BUNDLE_REPO}/commits/master"
 BUNDLE_ZIP_URL = f"https://github.com/{BUNDLE_REPO}/archive/refs/heads/master.zip"
+
+ZAPRET2_API_URL = "https://api.github.com/repos/bol-van/zapret2/releases/latest"
 
 DENO_API_URL = "https://api.github.com/repos/denoland/deno/releases/latest"
 DENO_ZIP_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
@@ -46,14 +51,21 @@ LOCAL_DOMAINS_GEO = LOCAL_CONFIG_DIR / "domains_geo.txt"
 LOCAL_GEOSITE_WARP = LOCAL_CONFIG_DIR / "geosite_warp.json"
 LOCAL_STRATEGIES_FILE = LOCAL_CONFIG_DIR / "strategies.json"
 
-APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / APP_NAME
-BIN_DIR = APP_DIR / "bin"
-DENO_EXE = BIN_DIR / "deno.exe"
-TG_PROXY_EXE = BIN_DIR / "tg-ws-proxy.exe"
-USQUE_EXE = BIN_DIR / "usque.exe"
-SINGBOX_EXE = BIN_DIR / "sing-box.exe"
+if IS_WINDOWS:
+    APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / APP_NAME
+    _EXE_SUFFIX = ".exe"
+else:
+    APP_DIR = Path(os.environ.get("KALITKA_APP_DIR", "/opt/kalitka"))
+    _EXE_SUFFIX = ""
 
-BUNDLE_DIR = APP_DIR / "bundle"
+BIN_DIR = APP_DIR / "bin"
+NFQWS2_EXE = BIN_DIR / "nfqws2"
+DENO_EXE = BIN_DIR / f"deno{_EXE_SUFFIX}"
+TG_PROXY_EXE = BIN_DIR / f"tg-ws-proxy{_EXE_SUFFIX}"
+USQUE_EXE = BIN_DIR / f"usque{_EXE_SUFFIX}"
+SINGBOX_EXE = BIN_DIR / f"sing-box{_EXE_SUFFIX}"
+
+BUNDLE_DIR = APP_DIR / ("bundle" if IS_WINDOWS else "zapret2")
 RULESETS_DIR = APP_DIR / "rulesets"
 LOGS_DIR = APP_DIR / "logs"
 
@@ -76,6 +88,8 @@ BG_RUNNER_PS1 = APP_DIR / "bg-runner.ps1"
 LAUNCH_VBS = APP_DIR / "launch-hidden.vbs"
 GEO_BG_RUNNER_PS1 = APP_DIR / "geo-runner.ps1"
 GEO_LAUNCH_VBS = APP_DIR / "geo-launch-hidden.vbs"
+LINUX_BG_RUNNER_SH = APP_DIR / "bg-runner.sh"
+LINUX_BG_STOP_SH = APP_DIR / "bg-stop.sh"
 
 RUNTIME_DOMAINS_YOUTUBE = APP_DIR / "domains_youtube.txt"
 RUNTIME_DOMAINS_DISCORD = APP_DIR / "domains_discord.txt"
@@ -176,10 +190,12 @@ def setup_logging() -> logging.Logger:
 
     logger = logging.getLogger(APP_NAME)
     logger.info("=" * 72)
-    logger.info("Session started | Python %s | OS: %s %s (%s)", sys.version.split()[0], platform.system(),
-                platform.release(), platform.version())
+    logger.info(
+        "Session started | Python %s | OS: %s %s (%s) | Arch: %s",
+        sys.version.split()[0], platform.system(), platform.release(), platform.version(), get_normalized_arch(),
+    )
     logger.info("Executable: %s | CWD: %s | AppDir: %s", sys.executable, Path.cwd(), APP_DIR)
-    logger.info("Admin privileges: %s", is_admin())
+    logger.info("Admin/Root privileges: %s", is_admin())
     return logger
 
 
@@ -246,19 +262,31 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 def is_admin() -> bool:
-    if os.name != "nt":
-        return False
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
+    if IS_WINDOWS:
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    if IS_LINUX:
+        try:
+            return os.geteuid() == 0
+        except AttributeError:
+            return False
+    return False
 
 
 def relaunch_as_admin() -> bool:
-    if os.name != "nt":
-        return False
-    script = str(Path(sys.argv[0]).resolve())
-    args = " ".join(f'"{a}"' for a in sys.argv[1:])
-    params = f'"{script}" {args}'.strip()
-    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(PROJECT_ROOT), 1)
-    return rc > 32
+    if IS_WINDOWS:
+        script = str(Path(sys.argv[0]).resolve())
+        args = " ".join(f'"{a}"' for a in sys.argv[1:])
+        params = f'"{script}" {args}'.strip()
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(PROJECT_ROOT), 1)
+        return rc > 32
+
+    if IS_LINUX and shutil.which("sudo"):
+        script = str(Path(sys.argv[0]).resolve())
+        try:
+            os.execvp("sudo", ["sudo", sys.executable, script, *sys.argv[1:]])
+        except OSError:
+            return False
+    return False

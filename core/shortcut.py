@@ -8,14 +8,37 @@ import sys
 from pathlib import Path
 
 from config.settings import APP_DIR, PROJECT_ROOT, ensure_app_dirs
+from core.platform_utils import IS_LINUX, IS_WINDOWS, chown_to_real_user, get_real_home, has_linux_gui
 
 logger = logging.getLogger(__name__)
 
 SHORTCUT_NAME = "Kalitka.lnk"
+LINUX_BIN_WRAPPER = Path("/usr/local/bin/kalitka")
+LINUX_DESKTOP_FILENAME = "kalitka.desktop"
 
 
 def _get_shortcut_folders() -> dict[str, Path]:
-    """Resolve real Desktop (including OneDrive redirection) and Start Menu Programs paths via Windows Shell."""
+    """Resolve Desktop and Applications/Start Menu paths on Windows and Linux."""
+    if IS_LINUX:
+        real_home = get_real_home()
+        desktop = real_home / "Desktop"
+        if shutil.which("xdg-user-dir"):
+            try:
+                from core.platform_utils import get_real_user, get_user_gui_env
+
+                env = get_user_gui_env()
+                real_user = get_real_user()
+                cmd = ["xdg-user-dir", "DESKTOP"]
+                if os.geteuid() == 0 and real_user and real_user != "root" and shutil.which("sudo"):
+                    cmd = ["sudo", "-u", real_user, "env", f"HOME={real_home}", *cmd]
+                res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=4)
+                if res.returncode == 0 and res.stdout.strip():
+                    desktop = Path(res.stdout.strip())
+            except Exception:
+                pass
+        apps_dir = real_home / ".local" / "share" / "applications"
+        return {"desktop": desktop, "start_menu": apps_dir}
+
     ps_script = (
         "$ws = New-Object -ComObject WScript.Shell;"
         "Write-Output ('DESKTOP=' + $ws.SpecialFolders.Item('Desktop'));"
@@ -55,6 +78,11 @@ def get_desktop_dir() -> Path:
 
 def get_shortcut_paths() -> list[Path]:
     folders = _get_shortcut_folders()
+    if IS_LINUX:
+        paths = [folders["start_menu"] / LINUX_DESKTOP_FILENAME]
+        if folders["desktop"].is_dir():
+            paths.append(folders["desktop"] / LINUX_DESKTOP_FILENAME)
+        return paths
     return [
         folders["desktop"] / SHORTCUT_NAME,
         folders["start_menu"] / SHORTCUT_NAME,
@@ -62,10 +90,17 @@ def get_shortcut_paths() -> list[Path]:
 
 
 def has_shortcuts() -> bool:
+    if IS_LINUX and LINUX_BIN_WRAPPER.exists():
+        return True
     return any(p.exists() for p in get_shortcut_paths())
 
 
 def has_all_shortcuts() -> bool:
+    if IS_LINUX:
+        if not LINUX_BIN_WRAPPER.exists():
+            return False
+        if not has_linux_gui():
+            return True
     paths = get_shortcut_paths()
     return bool(paths) and all(p.exists() for p in paths)
 
@@ -110,11 +145,85 @@ def _ensure_bom_launcher(launcher_ps1: Path, repo_install_ps1: Path) -> None:
         logger.warning("Failed to write UTF-8 BOM launcher.ps1: %s", exc)
 
 
+def _create_linux_shortcuts() -> tuple[bool, list[str]]:
+    ensure_app_dirs()
+    launcher_sh = APP_DIR / "launcher.sh"
+    repo_install_sh = PROJECT_ROOT / "install.sh"
+    if repo_install_sh.exists() and not launcher_sh.exists():
+        try:
+            shutil.copy2(repo_install_sh, launcher_sh)
+            os.chmod(launcher_sh, 0o755)
+        except OSError as exc:
+            logger.debug("Could not copy install.sh -> launcher.sh: %s", exc)
+
+    messages: list[str] = []
+    if launcher_sh.exists():
+        wrapper_body = (
+            "#!/usr/bin/env bash\n"
+            f'LAUNCHER="{launcher_sh}"\n'
+            'if [[ "$(id -u)" -ne 0 ]]; then\n'
+            '    exec sudo bash "$LAUNCHER" "$@"\n'
+            "fi\n"
+            'exec bash "$LAUNCHER" "$@"\n'
+        )
+    else:
+        py_exe = str(Path(sys.executable).resolve())
+        main_py = str(PROJECT_ROOT / "main.py")
+        wrapper_body = (
+            "#!/usr/bin/env bash\n"
+            'if [[ "$(id -u)" -ne 0 ]]; then\n'
+            f'    exec sudo "{py_exe}" "{main_py}" "$@"\n'
+            "fi\n"
+            f'exec "{py_exe}" "{main_py}" "$@"\n'
+        )
+
+    try:
+        LINUX_BIN_WRAPPER.parent.mkdir(parents=True, exist_ok=True)
+        LINUX_BIN_WRAPPER.write_text(wrapper_body, encoding="utf-8")
+        os.chmod(LINUX_BIN_WRAPPER, 0o755)
+        messages.append(f"Создана команда терминала: {LINUX_BIN_WRAPPER} (запуск: kalitka)")
+    except Exception as exc:
+        logger.warning("Failed to create %s: %s", LINUX_BIN_WRAPPER, exc)
+        messages.append(f"Не удалось создать {LINUX_BIN_WRAPPER}: {exc}")
+
+    if not has_linux_gui():
+        return True, messages
+
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Kalitka\n"
+        "Comment=Kalitka — настройка и диагностика модулей\n"
+        f"Exec={LINUX_BIN_WRAPPER}\n"
+        "Icon=network-vpn\n"
+        "Terminal=true\n"
+        "Categories=Network;Utility;\n"
+    )
+    all_ok = True
+    for entry_path in get_shortcut_paths():
+        try:
+            entry_path.parent.mkdir(parents=True, exist_ok=True)
+            chown_to_real_user(entry_path.parent)
+            entry_path.write_text(desktop_content, encoding="utf-8")
+            os.chmod(entry_path, 0o755)
+            chown_to_real_user(entry_path)
+            messages.append(f"Создан ярлык: {entry_path}")
+        except Exception as exc:
+            all_ok = False
+            logger.warning("Failed to create desktop shortcut %s: %s", entry_path, exc)
+            messages.append(f"Не удалось создать ярлык {entry_path}: {exc}")
+    return all_ok, messages
+
+
 def create_shortcuts() -> tuple[bool, list[str]]:
     """
-    Create Desktop & Start Menu shortcuts with RunAsAdministrator flag.
-    Uses hybrid launcher (APP_DIR/launcher.ps1) if installed via install.ps1, else local python + main.py.
+    Create Desktop & Start Menu shortcuts (Windows .lnk or Linux .desktop + /usr/local/bin/kalitka).
     """
+    if IS_LINUX:
+        return _create_linux_shortcuts()
+    if not IS_WINDOWS:
+        return False, ["Неподдерживаемая ОС для ярлыков."]
+
     ensure_app_dirs()
     launcher_ps1 = APP_DIR / "launcher.ps1"
     repo_install_ps1 = PROJECT_ROOT / "install.ps1"
@@ -173,6 +282,13 @@ def create_shortcuts() -> tuple[bool, list[str]]:
 
 def remove_shortcuts() -> list[str]:
     removed: list[str] = []
+    if IS_LINUX and LINUX_BIN_WRAPPER.exists():
+        try:
+            LINUX_BIN_WRAPPER.unlink()
+            removed.append(f"Удалена команда: {LINUX_BIN_WRAPPER}")
+        except Exception as exc:
+            removed.append(f"Не удалось удалить {LINUX_BIN_WRAPPER}: {exc}")
+
     for lnk_path in get_shortcut_paths():
         if lnk_path.exists():
             try:

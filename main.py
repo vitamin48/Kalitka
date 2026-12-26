@@ -12,6 +12,7 @@ from config.settings import (
     shutdown_logging,
 )
 from core.orchestrator import get_active_tunnel, get_services_snapshot, is_autostart_installed
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.ui_widgets import confirm_menu, select_menu
 from core.updater import sync_runtime_configs
 from ui.diagnostics import run_diagnostics_wizard, run_startup_warp_check
@@ -53,13 +54,23 @@ def _run_support_menu() -> None:
 
 
 def main() -> int:
-    if sys.platform != "win32":
-        console.print("[red]Поддерживается только Windows 10/11.[/red]")
+    if not (IS_WINDOWS or IS_LINUX):
+        console.print("[red]Поддерживаются только Windows 10/11 и Linux (Ubuntu).[/red]")
         return 1
 
     if not is_admin():
-        console.print("[yellow]Для работы Kalitka требуются права администратора (UAC).[/yellow]")
-        if confirm_menu("Перезапустить от имени администратора?", default=True, console=console):
+        prompt_title = (
+            "Перезапустить от имени администратора?"
+            if IS_WINDOWS
+            else "Перезапустить с правами суперпользователя (sudo)?"
+        )
+        warn_text = (
+            "[yellow]Для работы Kalitka требуются права администратора (UAC).[/yellow]"
+            if IS_WINDOWS
+            else "[yellow]Для работы Kalitka требуются права root (sudo).[/yellow]"
+        )
+        console.print(warn_text)
+        if confirm_menu(prompt_title, default=True, console=console):
             if relaunch_as_admin():
                 return 0
         return 1
@@ -68,9 +79,10 @@ def main() -> int:
     sync_runtime_configs()
 
     console.clear()
+    os_label = "Windows 10/11" if IS_WINDOWS else "Linux / Ubuntu"
     console.print(Panel.fit(
         "[bold cyan]Kalitka[/bold cyan]\n"
-        "Простая настройка стабильной работы YouTube, Telegram и сайтов (Windows 10/11)",
+        f"Простая настройка стабильной работы YouTube, Telegram и сайтов ({os_label})",
         border_style="cyan",
     ))
 
