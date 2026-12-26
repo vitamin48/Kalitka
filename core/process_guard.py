@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from pathlib import Path
 import psutil
 
 from config.settings import APP_DIR, SERVICE_NAME
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 
 logger = logging.getLogger(__name__)
 
@@ -23,11 +25,19 @@ COMPETING_PROCESS_NAMES = {
     "byedpi.exe",
     "ciadpi.exe",
     "spoofdpi.exe",
+    "nfqws",
+    "nfqws2",
+    "tpws",
+    "byedpi",
+    "ciadpi",
+    "spoofdpi",
 }
 
 COMPETING_SERVICE_KEYWORDS = (
     "zapret",
     "winws",
+    "nfqws",
+    "tpws",
     "goodbyedpi",
     "byedpi",
 )
@@ -44,26 +54,36 @@ VPN_PROCESS_NAMES = {
     "clash-verge.exe",
     "warp-svc.exe",
     "cloudflare warp.exe",
+    "openvpn",
+    "nekobox",
+    "nekoray",
+    "amneziavpn",
+    "clash-verge",
+    "warp-svc",
+    "happ",
+    "v2rayn",
 }
 
 VPN_SERVICE_MAP = {
     "warp-svc.exe": "CloudflareWARP",
     "amneziavpn.exe": "AmneziaVPN-service",
+    "warp-svc": "warp-svc",
 }
 
 FOREIGN_TUN_REGEX = re.compile(
-    r"\b(tun\d*|utun\d*|wintun|wireguard|openvpn|amneziavpn|amnezia|happ|sing-tun|nekobox|cloudflarewarp|warp)\b"
+    r"\b(tun\d*|utun\d*|wintun|wireguard|wg\d*|openvpn|amneziavpn|amnezia|happ|sing-tun|nekobox|cloudflarewarp|warp)\b"
     r"|tap-windows|wintun\s+userspace|vpn",
     re.IGNORECASE,
 )
 
 IGNORED_ADAPTER_REGEX = re.compile(
-    r"hyper-v|vethernet|vmware|virtualbox|loopback|bluetooth|teredo|isatap|wan miniport|kernel debug",
+    r"hyper-v|vethernet|vmware|virtualbox|loopback|bluetooth|teredo|isatap|wan miniport|kernel debug"
+    r"|\blo\b|docker|veth|virbr|\bbr-\w+",
     re.IGNORECASE,
 )
 
 _SPLIT_HALF_PREFIXES = {"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
-_ZERO_DEFAULT_PREFIXES = {"0.0.0.0/0", "::/0"}
+_ZERO_DEFAULT_PREFIXES = {"0.0.0.0/0", "::/0", "default"}
 
 
 @dataclass
@@ -85,7 +105,8 @@ def _is_inside_app_dir(exe_path: str) -> bool:
     try:
         app_resolved = str(APP_DIR.resolve()).lower().rstrip("\\/")
         exe_resolved = str(Path(exe_path).resolve()).lower()
-        return exe_resolved.startswith(app_resolved + "\\")
+        sep = "\\" if IS_WINDOWS else "/"
+        return exe_resolved.startswith(app_resolved + sep)
     except Exception:
         return False
 
@@ -120,7 +141,7 @@ def _collect_winning_default_route_ifs(
             continue
 
         if prefix in _ZERO_DEFAULT_PREFIXES:
-            family = "ipv4" if "." in prefix else "ipv6"
+            family = str(r.get("_family") or ("ipv4" if "." in prefix else "ipv6"))
             try:
                 route_metric = int(r.get("RouteMetric") or 0)
             except (TypeError, ValueError):
@@ -141,6 +162,93 @@ def _collect_winning_default_route_ifs(
     return winning_ifs
 
 
+def _get_linux_active_foreign_tun_adapters(
+        own_adapter_name: str,
+        only_default_route: bool,
+) -> list[tuple[str, str]]:
+    if not shutil.which("ip"):
+        return []
+
+    found: list[tuple[str, str]] = []
+    try:
+        r_links = subprocess.run(["ip", "-j", "link", "show"], capture_output=True, text=True, timeout=5)
+        if r_links.returncode != 0 or not r_links.stdout.strip():
+            return found
+
+        links = json.loads(r_links.stdout)
+        up_if_indices: set[int] = set()
+        dev_to_idx: dict[str, int] = {}
+        up_links: list[dict] = []
+
+        for item in links:
+            if not isinstance(item, dict):
+                continue
+            flags = [str(f).upper() for f in (item.get("flags") or [])]
+            state = str(item.get("operstate") or "").upper()
+            if "UP" not in flags and state not in ("UP", "UNKNOWN"):
+                continue
+            ifname = str(item.get("ifname") or "").strip()
+            try:
+                if_idx = int(item.get("ifindex"))
+            except (TypeError, ValueError):
+                continue
+            up_if_indices.add(if_idx)
+            dev_to_idx[ifname] = if_idx
+            up_links.append(item)
+
+        winning_ifs: set[int] = set()
+        if only_default_route:
+            norm_routes: list[dict] = []
+            for family_flag, family_name in (("-4", "ipv4"), ("-6", "ipv6")):
+                r_rt = subprocess.run(
+                    ["ip", "-j", family_flag, "route", "show"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if r_rt.returncode != 0 or not r_rt.stdout.strip():
+                    continue
+                for rt in json.loads(r_rt.stdout):
+                    if not isinstance(rt, dict):
+                        continue
+                    dst = str(rt.get("dst") or "").strip()
+                    if dst not in _SPLIT_HALF_PREFIXES and dst not in _ZERO_DEFAULT_PREFIXES:
+                        continue
+                    dev = str(rt.get("dev") or "").strip()
+                    if dev not in dev_to_idx:
+                        continue
+                    norm_routes.append({
+                        "InterfaceIndex": dev_to_idx[dev],
+                        "DestinationPrefix": dst,
+                        "_family": family_name,
+                        "RouteMetric": int(rt.get("metric") or 0),
+                        "InterfaceMetric": 0,
+                    })
+            winning_ifs = _collect_winning_default_route_ifs(norm_routes, up_if_indices)
+
+        own_low = own_adapter_name.lower()
+        for item in up_links:
+            ifname = str(item.get("ifname") or "").strip()
+            desc = str(item.get("linkinfo", {}).get("info_kind") or item.get("link_type") or "tun")
+            if not ifname or ifname.lower() == own_low:
+                continue
+            combined = f"{ifname} {desc}"
+            if IGNORED_ADAPTER_REGEX.search(combined):
+                continue
+            if not FOREIGN_TUN_REGEX.search(combined):
+                continue
+
+            if only_default_route:
+                if_idx = dev_to_idx.get(ifname, -1)
+                if if_idx not in winning_ifs:
+                    logger.debug("Skipping non-internet/split-tunnel Linux interface '%s' (%s)", ifname, desc)
+                    continue
+            found.append((ifname, desc))
+    except Exception as exc:
+        logger.debug("Failed to inspect Linux TUN adapters: %s", exc)
+    return found
+
+
 def get_active_foreign_tun_adapters(
         own_adapter_name: str = "kalitka-tun",
         only_default_route: bool = False,
@@ -150,6 +258,9 @@ def get_active_foreign_tun_adapters(
     When only_default_route=True, ignores idle, split-tunnel (e.g. local OpenVPN/WireGuard),
     and high-metric virtual LAN adapters (e.g. Radmin VPN) that do not actually win internet routing.
     """
+    if IS_LINUX:
+        return _get_linux_active_foreign_tun_adapters(own_adapter_name, only_default_route)
+
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
         "$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | "
@@ -229,6 +340,22 @@ def get_active_foreign_tun_adapters(
 
 
 def _query_service_state(service_name: str) -> str | None:
+    if IS_LINUX:
+        if not shutil.which("systemctl"):
+            return None
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", service_name],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if res.stdout.strip().lower() == "active":
+                return "RUNNING"
+        except Exception:
+            pass
+        return None
+
     try:
         res = subprocess.run(
             ["sc.exe", "query", service_name],
@@ -251,6 +378,31 @@ def _query_service_state(service_name: str) -> str | None:
 
 def _list_running_services() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
+    if IS_LINUX:
+        if not shutil.which("systemctl"):
+            return found
+        try:
+            res = subprocess.run(
+                ["systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--no-legend"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            for raw in res.stdout.splitlines():
+                parts = raw.strip().split(None, 4)
+                if not parts:
+                    continue
+                unit = parts[0]
+                desc = parts[4] if len(parts) >= 5 else unit
+                low = unit.lower()
+                if low.startswith("kalitka"):
+                    continue
+                if any(k in low or k in desc.lower() for k in COMPETING_SERVICE_KEYWORDS):
+                    found.append((unit, desc))
+        except Exception as exc:
+            logger.debug("systemctl list-units failed: %s", exc)
+        return found
+
     try:
         res = subprocess.run(
             ["sc.exe", "query", "type=", "service", "state=", "active"],
@@ -285,6 +437,8 @@ def check_competitors(
 ) -> CompetitorReport:
     """Detect competing DPI bypass processes/services, occupied WinDivert, and running VPN clients."""
     report = CompetitorReport()
+    own_dpi_names = {"nfqws2"} if IS_LINUX else {"winws2.exe"}
+    singbox_names = {"sing-box", "xray"} if IS_LINUX else {"sing-box.exe", "xray.exe"}
 
     for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
@@ -293,19 +447,19 @@ def check_competitors(
             exe = proc.info.get("exe") or "<unknown>"
 
             if name in COMPETING_PROCESS_NAMES:
-                if own_winws2_running and name == "winws2.exe" and _is_inside_app_dir(exe):
+                if own_winws2_running and name in own_dpi_names and _is_inside_app_dir(exe):
                     continue
                 report.processes.append((proc.info["pid"], name_orig, exe))
             elif name in VPN_PROCESS_NAMES:
                 report.vpn_processes.append((proc.info["pid"], name_orig))
-            elif name in ("sing-box.exe", "xray.exe") and not _is_inside_app_dir(exe):
+            elif name in singbox_names and not _is_inside_app_dir(exe):
                 report.vpn_processes.append((proc.info["pid"], name_orig))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
     report.services = _list_running_services()
 
-    if not own_winws2_running and not report.processes:
+    if IS_WINDOWS and not own_winws2_running and not report.processes:
         for drv in ("WinDivert", "WinDivert14"):
             state = _query_service_state(drv)
             if state and "RUNNING" in state.upper():
@@ -332,14 +486,17 @@ def stop_competitors(report: CompetitorReport) -> list[str]:
 
     for svc_name, _ in report.services:
         try:
-            res = subprocess.run(
-                ["sc.exe", "stop", svc_name],
-                capture_output=True,
-                text=True,
-                encoding="cp866",
-                errors="replace",
-                timeout=10,
-            )
+            if IS_LINUX:
+                res = subprocess.run(["systemctl", "stop", svc_name], capture_output=True, text=True, timeout=10)
+            else:
+                res = subprocess.run(
+                    ["sc.exe", "stop", svc_name],
+                    capture_output=True,
+                    text=True,
+                    encoding="cp866",
+                    errors="replace",
+                    timeout=10,
+                )
             if res.returncode == 0:
                 actions.append(f"Служба '{svc_name}' остановлена.")
             else:
@@ -363,7 +520,7 @@ def stop_competitors(report: CompetitorReport) -> list[str]:
         except Exception as exc:
             actions.append(f"Не удалось завершить '{name}' (PID {pid}): {exc}")
 
-    if report.windivert_busy_by_other or report.processes or report.services:
+    if IS_WINDOWS and (report.windivert_busy_by_other or report.processes or report.services):
         for drv in ("WinDivert", "WinDivert14"):
             state = _query_service_state(drv)
             if state and "RUNNING" in state.upper():
@@ -386,7 +543,10 @@ def stop_vpn_conflicts(report: CompetitorReport) -> list[str]:
             try:
                 state = _query_service_state(svc)
                 if state and "RUNNING" in state.upper():
-                    subprocess.run(["sc.exe", "stop", svc], capture_output=True, timeout=10)
+                    if IS_LINUX:
+                        subprocess.run(["systemctl", "stop", svc], capture_output=True, timeout=10)
+                    else:
+                        subprocess.run(["sc.exe", "stop", svc], capture_output=True, timeout=10)
                     actions.append(f"Служба '{svc}' временно остановлена (программа не удалена).")
             except Exception as exc:
                 actions.append(f"Не удалось остановить службу '{svc}': {exc}")

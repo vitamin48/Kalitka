@@ -3,12 +3,16 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import shutil
 import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
+
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,11 @@ VIRTUAL_ADAPTER_KEYWORDS = (
     "sing-box",
     "sing-tun",
     "xray",
+    "docker",
+    "veth",
+    "virbr",
+    "br-",
+    "kalitka",
 )
 
 GOOGLE_YOUTUBE_PREFIXES = (
@@ -48,20 +57,26 @@ GOOGLE_YOUTUBE_PREFIXES = (
     ipaddress.ip_network("64.18.0.0/20"),
 )
 
+FAKEIP_NET_V4 = ipaddress.ip_network("198.18.0.0/15")
+
 DOH_PROVIDERS = {
     "google": {
         "label": "Google DNS (8.8.8.8 / 8.8.4.4)",
         "servers": ["8.8.8.8", "8.8.4.4"],
         "template": "https://dns.google/dns-query",
         "probe_url": "https://8.8.8.8/resolve",
+        "dot_servers": ["8.8.8.8#dns.google", "8.8.4.4#dns.google"],
     },
     "cloudflare": {
         "label": "Cloudflare DNS (1.1.1.1 / 1.0.0.1)",
         "servers": ["1.1.1.1", "1.0.0.1"],
         "template": "https://cloudflare-dns.com/dns-query",
         "probe_url": "https://1.1.1.1/dns-query",
+        "dot_servers": ["1.1.1.1#cloudflare-dns.com", "1.0.0.1#cloudflare-dns.com"],
     },
 }
+
+LINUX_RESOLVED_DROPIN = Path("/etc/systemd/resolved.conf.d/kalitka.conf")
 
 
 @dataclass
@@ -130,6 +145,14 @@ def _is_google_ip(ip_str: str) -> bool:
     return any(addr in net for net in GOOGLE_YOUTUBE_PREFIXES)
 
 
+def _is_fakeip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return addr.version == 4 and addr in FAKEIP_NET_V4
+    except ValueError:
+        return False
+
+
 def _is_local_or_bogus_ip(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
@@ -154,6 +177,29 @@ def _same_slash16(ip_a: str, ip_b: str) -> bool:
 
 
 def _get_active_dns_servers_summary() -> str:
+    if IS_LINUX:
+        if shutil.which("resolvectl"):
+            try:
+                res = subprocess.run(["resolvectl", "dns"], capture_output=True, text=True, timeout=4)
+                if res.returncode == 0 and res.stdout.strip():
+                    lines = [ln.strip() for ln in res.stdout.splitlines() if ":" in ln and ln.split(":", 1)[1].strip()]
+                    if lines:
+                        return "; ".join(lines[:4])
+            except Exception:
+                pass
+        resolv = Path("/etc/resolv.conf")
+        if resolv.exists():
+            try:
+                servers = [
+                    ln.split()[1]
+                    for ln in resolv.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.strip().startswith("nameserver ") and len(ln.split()) >= 2
+                ]
+                return ", ".join(servers)
+            except OSError:
+                pass
+        return ""
+
     try:
         res = subprocess.run(
             [
@@ -209,8 +255,8 @@ def diagnose_youtube_dns(host: str = "www.youtube.com") -> DnsDiagnostic:
         logger.error("System DNS failed for %s (DoH also unreachable): %s", host, diag.error)
         return diag
 
-    # Note: 198.18.x.x is expected when sing-box FakeIP TUN is already running
-    if any(ip.startswith("198.18.") for ip in diag.system_ips):
+    # Note: 198.18.0.0/15 is expected when sing-box FakeIP TUN is already running
+    if any(_is_fakeip(ip) for ip in diag.system_ips):
         diag.ok = True
         logger.info("System DNS returned FakeIP (sing-box active) for %s -> %s", host, diag.system_ips)
         return diag
@@ -257,8 +303,56 @@ def check_system_dns(host: str = "www.youtube.com") -> tuple[bool, list[str], st
     return diag.ok, diag.system_ips, diag.error
 
 
+def _detect_linux_physical_adapter() -> NetworkAdapterInfo | None:
+    if not shutil.which("ip"):
+        return None
+    try:
+        r_routes = subprocess.run(["ip", "-j", "-4", "route", "show", "default"], capture_output=True, text=True,
+                                  timeout=5)
+        r_links = subprocess.run(["ip", "-j", "link", "show"], capture_output=True, text=True, timeout=5)
+        if r_routes.returncode != 0 or r_links.returncode != 0:
+            return None
+
+        routes = json.loads(r_routes.stdout or "[]")
+        links = json.loads(r_links.stdout or "[]")
+        link_map = {str(it.get("ifname") or ""): it for it in links if isinstance(it, dict)}
+
+        routes.sort(key=lambda r: int(r.get("metric") or 0))
+        for rt in routes:
+            dev = str(rt.get("dev") or "")
+            if not dev or any(k in dev.lower() for k in VIRTUAL_ADAPTER_KEYWORDS):
+                continue
+            info = link_map.get(dev) or {}
+            return NetworkAdapterInfo(
+                alias=dev,
+                description=str(info.get("link_type") or dev),
+                interface_index=int(info.get("ifindex") or 0),
+                status=str(info.get("operstate") or "UP"),
+            )
+
+        for it in links:
+            dev = str(it.get("ifname") or "")
+            state = str(it.get("operstate") or "").upper()
+            if not dev or dev == "lo" or state not in ("UP", "UNKNOWN"):
+                continue
+            if any(k in dev.lower() for k in VIRTUAL_ADAPTER_KEYWORDS):
+                continue
+            return NetworkAdapterInfo(
+                alias=dev,
+                description=str(it.get("link_type") or dev),
+                interface_index=int(it.get("ifindex") or 0),
+                status=state,
+            )
+    except Exception as exc:
+        logger.warning("Failed to detect active Linux physical adapter: %s", exc)
+    return None
+
+
 def detect_active_physical_adapter() -> NetworkAdapterInfo | None:
     """Detect the primary physical network adapter used for default internet routing."""
+    if IS_LINUX:
+        return _detect_linux_physical_adapter()
+
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
         "$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | "
@@ -306,8 +400,46 @@ def detect_active_physical_adapter() -> NetworkAdapterInfo | None:
     return None
 
 
+def _enable_linux_encrypted_dns(adapter: NetworkAdapterInfo, provider: str = "google") -> tuple[bool, list[str]]:
+    cfg = DOH_PROVIDERS.get(provider, DOH_PROVIDERS["google"])
+    servers = cfg["servers"]
+    dot_servers = cfg["dot_servers"]
+    logs: list[str] = []
+
+    if shutil.which("resolvectl") and Path("/run/systemd/resolve").exists():
+        try:
+            LINUX_RESOLVED_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+            dropin_body = (
+                "[Resolve]\n"
+                f"DNS={' '.join(dot_servers)}\n"
+                "DNSOverTLS=yes\n"
+            )
+            LINUX_RESOLVED_DROPIN.write_text(dropin_body, encoding="utf-8")
+            subprocess.run(["systemctl", "restart", "systemd-resolved"], capture_output=True, timeout=10)
+            subprocess.run(["resolvectl", "flush-caches"], capture_output=True, timeout=5)
+            logs.append(f"Включён шифрованный DNS (DoT) в systemd-resolved: {', '.join(servers)}.")
+            logs.append(f"Кэш DNS очищен; конфиг: {LINUX_RESOLVED_DROPIN}.")
+            return True, logs
+        except Exception as exc:
+            logger.warning("Failed to configure systemd-resolved DoT: %s", exc)
+
+    # Fallback (e.g. WSL2 without systemd-resolved): set clean nameservers in /etc/resolv.conf
+    try:
+        resolv = Path("/etc/resolv.conf")
+        lines = [f"nameserver {s}" for s in servers]
+        resolv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        logs.append(f"Назначены чистые DNS {', '.join(servers)} в /etc/resolv.conf (интерфейс {adapter.alias}).")
+        return True, logs
+    except Exception as exc:
+        logs.append(f"Не удалось настроить DNS на Linux: {exc}")
+        return False, logs
+
+
 def enable_windows_doh(adapter: NetworkAdapterInfo, provider: str = "google") -> tuple[bool, list[str]]:
-    """Configure Windows 11 DNS-over-HTTPS (DoH) on the given physical adapter and flush cache."""
+    """Configure encrypted DNS (DoH on Windows 11, DoT/systemd-resolved on Linux) and flush cache."""
+    if IS_LINUX:
+        return _enable_linux_encrypted_dns(adapter, provider=provider)
+
     cfg = DOH_PROVIDERS.get(provider, DOH_PROVIDERS["google"])
     servers = cfg["servers"]
     template = cfg["template"]
@@ -375,8 +507,48 @@ def enable_windows_doh(adapter: NetworkAdapterInfo, provider: str = "google") ->
         return False, logs
 
 
+def _heal_linux_adapter(adapter: NetworkAdapterInfo) -> tuple[bool, list[str]]:
+    logs: list[str] = []
+    if shutil.which("resolvectl"):
+        try:
+            subprocess.run(["resolvectl", "flush-caches"], capture_output=True, timeout=5)
+            logs.append("Кэш systemd-resolved очищен (resolvectl flush-caches).")
+        except Exception as exc:
+            logs.append(f"resolvectl flush-caches: {exc}")
+
+    if shutil.which("nmcli"):
+        try:
+            subprocess.run(["nmcli", "device", "disconnect", adapter.alias], capture_output=True, timeout=8)
+            time.sleep(1.5)
+            res = subprocess.run(["nmcli", "device", "connect", adapter.alias], capture_output=True, text=True,
+                                 timeout=15)
+            if res.returncode == 0:
+                logs.append(f"Подключение '{adapter.alias}' переподключено через NetworkManager.")
+                time.sleep(1.5)
+                return True, logs
+        except Exception as exc:
+            logs.append(f"nmcli reconnect warning: {exc}")
+
+    if shutil.which("ip"):
+        try:
+            subprocess.run(["ip", "link", "set", "dev", adapter.alias, "down"], capture_output=True, timeout=5)
+            time.sleep(1.5)
+            subprocess.run(["ip", "link", "set", "dev", adapter.alias, "up"], capture_output=True, timeout=5)
+            time.sleep(2.0)
+            logs.append(f"Интерфейс '{adapter.alias}' перезапущен (ip link down/up).")
+            return True, logs
+        except Exception as exc:
+            logs.append(f"Ошибка перезапуска '{adapter.alias}': {exc}")
+            return False, logs
+
+    return False, logs
+
+
 def heal_network_adapter(adapter: NetworkAdapterInfo) -> tuple[bool, list[str]]:
-    """Flush DNS, reset leftover local VPN DNS (127.x/198.18.x/172.19.x) if present, and cycle adapter."""
+    """Flush DNS, reset leftover local VPN DNS if present, and cycle adapter."""
+    if IS_LINUX:
+        return _heal_linux_adapter(adapter)
+
     logs: list[str] = []
 
     try:
@@ -403,7 +575,7 @@ def heal_network_adapter(adapter: NetworkAdapterInfo) -> tuple[bool, list[str]]:
             addrs = json.loads(dns_res.stdout.strip())
             if isinstance(addrs, str):
                 addrs = [addrs]
-            if any(a.startswith(("127.", "198.18.", "172.19.")) for a in (addrs or [])):
+            if any(a.startswith(("127.", "198.18.", "198.19.", "172.19.")) for a in (addrs or [])):
                 subprocess.run(
                     [
                         "powershell.exe",

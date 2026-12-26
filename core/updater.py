@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import tarfile
 import tempfile
 import time
 import zipfile
@@ -42,6 +43,7 @@ from config.settings import (
     LOCAL_DOMAINS_YOUTUBE,
     LOCAL_GEOSITE_WARP,
     LOCAL_STRATEGIES_FILE,
+    NFQWS2_EXE,
     RULESETS_DIR,
     RUNTIME_DOMAINS_DISCORD,
     RUNTIME_DOMAINS_GEO,
@@ -59,10 +61,12 @@ from config.settings import (
     UPDATE_CACHE_FILE,
     USQUE_API_URL,
     USQUE_EXE,
+    ZAPRET2_API_URL,
     ensure_app_dirs,
     load_state,
     save_state,
 )
+from core.platform_utils import IS_LINUX, IS_WINDOWS, get_normalized_arch
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -82,11 +86,20 @@ RU_RULESETS: tuple[tuple[str, str], ...] = (
     ("geoip_ru", RU_GEOIP_SRS_URL),
 )
 
+_ZAPRET2_BIN_SUBDIR_MAP = {
+    "amd64": "linux-x86_64",
+    "386": "linux-x86",
+    "arm64": "linux-arm64",
+    "armv7": "linux-arm",
+    "mipsel": "linux-mipsel",
+    "mips": "linux-mips",
+}
+
 
 @dataclass
 class BundlePaths:
     root_dir: Path
-    winws2_exe: Path
+    winws2_exe: Path  # winws2.exe on Windows, nfqws2 on Linux
     lua_lib: Path
     lua_antidpi: Path
     lua_auto: Path
@@ -108,6 +121,34 @@ def _cleanup_app_tmp(tmp_dir: Path) -> None:
             base_tmp.rmdir()
     except Exception:
         pass
+
+
+def _make_executable(path: Path) -> None:
+    if IS_LINUX and path.exists():
+        try:
+            mode = path.stat().st_mode
+            os.chmod(path, mode | 0o755)
+        except OSError as exc:
+            logger.debug("chmod failed for %s: %s", path, exc)
+
+
+def _extract_archive(archive_path: Path, extract_dir: Path) -> None:
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    low = archive_path.name.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zf.extractall(extract_dir)
+        return
+
+    if low.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            try:
+                tf.extractall(extract_dir, filter="data")
+            except TypeError:
+                tf.extractall(extract_dir)
+        return
+
+    raise RuntimeError(f"Неподдерживаемый формат архива: {archive_path.name}")
 
 
 def _load_update_cache() -> dict[str, Any]:
@@ -297,9 +338,60 @@ def _merge_missing_domains(src: Path, dst: Path) -> None:
     _merge_missing_domain_text(src.read_text(encoding="utf-8", errors="replace"), dst)
 
 
+def _find_linux_nfqws2_in_tree(root_dir: Path) -> Path | None:
+    arch = get_normalized_arch()
+    subdir = _ZAPRET2_BIN_SUBDIR_MAP.get(arch, "linux-x86_64")
+    for cand in (
+            root_dir / "binaries" / subdir / "nfqws2",
+            root_dir / "binaries" / "my" / "nfqws2",
+    ):
+        if cand.is_file():
+            return cand
+    matches = [p for p in root_dir.rglob("nfqws2") if p.is_file() and subdir in str(p)]
+    if matches:
+        return matches[0]
+    return None
+
+
 def discover_bundle_paths(root_dir: Path = BUNDLE_DIR) -> BundlePaths | None:
     if not root_dir.exists():
         return None
+
+    def _find_lua(filename: str) -> Path | None:
+        matches = list(root_dir.rglob(filename))
+        if not matches:
+            return None
+        matches.sort(key=lambda p: (0 if ("zapret2" in str(p).lower() or "nfq2" in str(p).lower()) else 1,
+                                    len(str(p))))
+        return matches[0]
+
+    lua_lib = _find_lua("zapret-lib.lua")
+    lua_antidpi = _find_lua("zapret-antidpi.lua")
+    lua_auto = _find_lua("zapret-auto.lua")
+    if not (lua_lib and lua_antidpi and lua_auto):
+        return None
+
+    bc2_matches = list(root_dir.rglob("blockcheck2.sh"))
+    bc2_path = bc2_matches[0] if bc2_matches else None
+
+    if IS_LINUX:
+        nfqws2_in_tree = _find_linux_nfqws2_in_tree(root_dir)
+        dpi_exe = NFQWS2_EXE if NFQWS2_EXE.is_file() else nfqws2_in_tree
+        if dpi_exe is None:
+            logger.error("nfqws2 not found inside %s for arch=%s", root_dir, get_normalized_arch())
+            return None
+        _make_executable(dpi_exe)
+        if bc2_path is not None:
+            _make_executable(bc2_path)
+        return BundlePaths(
+            root_dir=root_dir,
+            winws2_exe=dpi_exe,
+            lua_lib=lua_lib,
+            lua_antidpi=lua_antidpi,
+            lua_auto=lua_auto,
+            cygwin_bash=None,
+            blockcheck2_sh=bc2_path,
+        )
 
     winws2_candidates = list(root_dir.rglob("winws2.exe"))
     standalone_exe: Path | None = None
@@ -316,22 +408,7 @@ def discover_bundle_paths(root_dir: Path = BUNDLE_DIR) -> BundlePaths | None:
         logger.error("winws2.exe not found inside %s", root_dir)
         return None
 
-    def _find_lua(filename: str) -> Path | None:
-        matches = list(root_dir.rglob(filename))
-        if not matches:
-            return None
-        matches.sort(key=lambda p: (0 if "zapret2" in str(p).lower() else 1, len(str(p))))
-        return matches[0]
-
-    lua_lib = _find_lua("zapret-lib.lua")
-    lua_antidpi = _find_lua("zapret-antidpi.lua")
-    lua_auto = _find_lua("zapret-auto.lua")
-    if not (lua_lib and lua_antidpi and lua_auto):
-        return None
-
     bash_matches = [p for p in root_dir.rglob("bash.exe") if "cygwin" in str(p).lower()]
-    bc2_matches = list(root_dir.rglob("blockcheck2.sh"))
-
     return BundlePaths(
         root_dir=root_dir,
         winws2_exe=standalone_exe,
@@ -339,7 +416,7 @@ def discover_bundle_paths(root_dir: Path = BUNDLE_DIR) -> BundlePaths | None:
         lua_antidpi=lua_antidpi,
         lua_auto=lua_auto,
         cygwin_bash=bash_matches[0] if bash_matches else None,
-        blockcheck2_sh=bc2_matches[0] if bc2_matches else None,
+        blockcheck2_sh=bc2_path,
     )
 
 
@@ -389,10 +466,142 @@ def sync_runtime_configs() -> tuple[bool, str]:
         return False, f"Удалённое обновление конфигов не удалось ({exc}); оставлены локальные."
 
 
+def _check_and_update_linux_zapret2(
+        force: bool = False,
+        console: Console | None = None,
+) -> tuple[bool, str, BundlePaths | None]:
+    ensure_app_dirs()
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    state = load_state()
+    current_ver = state.get("bundle_commit", "")
+    existing_paths = discover_bundle_paths()
+
+    latest_ver = ""
+    download_url = ""
+    expected_sha256 = ""
+    cache_key = "zapret2_linux_release"
+
+    cached = None if (force or existing_paths is None) else _get_fresh_cache_entry(cache_key)
+    if cached is not None and (existing_paths is not None or bool(cached.get("download_url"))):
+        latest_ver = str(cached.get("latest", ""))
+        download_url = str(cached.get("download_url") or "")
+        expected_sha256 = str(cached.get("sha256") or "")
+    else:
+        try:
+            with httpx.Client(
+                    timeout=10.0,
+                    trust_env=False,
+                    headers={"User-Agent": "kalitka-updater"},
+                    follow_redirects=True,
+            ) as client:
+                resp = client.get(ZAPRET2_API_URL)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    latest_ver = str(data.get("tag_name", ""))
+                    for asset in data.get("assets", []):
+                        aname = str(asset.get("name", ""))
+                        if re.fullmatch(r"zapret2-v?[\d.]+\.tar\.gz", aname, re.IGNORECASE):
+                            download_url = str(asset.get("browser_download_url") or "")
+                            expected_sha256 = _extract_sha256_digest(asset)
+                            break
+                    if not download_url:
+                        for asset in data.get("assets", []):
+                            aname = str(asset.get("name", ""))
+                            if aname.lower().endswith(".tar.gz") and "openwrt" not in aname.lower():
+                                download_url = str(asset.get("browser_download_url") or "")
+                                expected_sha256 = _extract_sha256_digest(asset)
+                                break
+                    if latest_ver and download_url:
+                        _set_cache_entry(
+                            cache_key,
+                            {"latest": latest_ver, "download_url": download_url, "sha256": expected_sha256},
+                        )
+        except Exception as exc:
+            logger.warning("Failed to check bol-van/zapret2 release: %s", exc)
+
+    need_download = force or (existing_paths is None) or (bool(latest_ver) and latest_ver != current_ver)
+    if not need_download:
+        return True, f"Движок zapret2 (nfqws2) актуален ({current_ver or 'local'}).", existing_paths
+
+    if not download_url:
+        if existing_paths is not None:
+            return False, "Не удалось получить ссылку на релиз zapret2; используется локальная версия.", existing_paths
+        return False, "Не удалось получить ссылку на релиз bol-van/zapret2.", None
+
+    tmp_dir = _get_app_tmp_dir("zapret2_")
+    tar_path = tmp_dir / "zapret2.tar.gz"
+    extract_dir = tmp_dir / "extracted"
+    backup_dir = APP_DIR / "zapret2.bak"
+
+    try:
+        _stream_download_with_progress(download_url, tar_path, f"Скачиваю zapret2 ({latest_ver or 'latest'})", console)
+        if expected_sha256:
+            _verify_sha256(tar_path, expected_sha256)
+
+        _extract_archive(tar_path, extract_dir)
+        subfolders = [p for p in extract_dir.iterdir() if p.is_dir()]
+        source_root = subfolders[0] if len(subfolders) == 1 else extract_dir
+
+        nfqws2_src = _find_linux_nfqws2_in_tree(source_root)
+        if nfqws2_src is None:
+            raise RuntimeError(
+                f"В архиве zapret2 не найден бинарник nfqws2 для архитектуры {get_normalized_arch()}."
+            )
+
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+        moved_old = False
+        if BUNDLE_DIR.exists():
+            _stop_own_binary("nfqws2")
+            BUNDLE_DIR.rename(backup_dir)
+            moved_old = True
+
+        try:
+            shutil.move(str(source_root), str(BUNDLE_DIR))
+        except Exception:
+            if moved_old and backup_dir.exists() and not BUNDLE_DIR.exists():
+                try:
+                    backup_dir.rename(BUNDLE_DIR)
+                except OSError as restore_exc:
+                    logger.error("Failed to rollback zapret2.bak: %s", restore_exc)
+            raise
+        else:
+            if moved_old and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+        nfqws2_installed = _find_linux_nfqws2_in_tree(BUNDLE_DIR)
+        if nfqws2_installed is not None:
+            tmp_bin = NFQWS2_EXE.with_suffix(".tmp")
+            shutil.copy2(nfqws2_installed, tmp_bin)
+            _make_executable(tmp_bin)
+            os.replace(tmp_bin, NFQWS2_EXE)
+
+        paths = discover_bundle_paths()
+        if paths is None:
+            raise RuntimeError("Не удалось инициализировать обновлённый zapret2 (nfqws2 + Lua-модули).")
+
+        if latest_ver:
+            state["bundle_commit"] = latest_ver
+            save_state(state)
+
+        return True, f"Движок zapret2 (nfqws2) обновлён ({latest_ver or 'latest'}).", paths
+    except Exception as exc:
+        logger.exception("zapret2 Linux download/install failed: %s", exc)
+        if existing_paths is not None:
+            return False, f"Ошибка обновления zapret2 ({exc}), используется локальная версия.", existing_paths
+        return False, f"Критическая ошибка загрузки zapret2: {exc}", None
+    finally:
+        _cleanup_app_tmp(tmp_dir)
+
+
 def check_and_update_bundle(
         force: bool = False,
         console: Console | None = None,
 ) -> tuple[bool, str, BundlePaths | None]:
+    if IS_LINUX:
+        return _check_and_update_linux_zapret2(force=force, console=console)
+
     ensure_app_dirs()
     state = load_state()
     current_sha = state.get("bundle_commit", "")
@@ -433,8 +642,7 @@ def check_and_update_bundle(
         logger.debug(
             "zapret-win-bundle master.zip does not expose a release SHA-256 digest; skipping checksum verification.")
         _stream_download_with_progress(BUNDLE_ZIP_URL, zip_path, "Скачиваю zapret-win-bundle", console)
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
+        _extract_archive(zip_path, extract_dir)
 
         subfolders = [p for p in extract_dir.iterdir() if p.is_dir()]
         source_root = subfolders[0] if len(subfolders) == 1 else extract_dir
@@ -490,10 +698,20 @@ def check_and_update_bundle(
         _cleanup_app_tmp(tmp_dir)
 
 
-def _update_github_zip_exe(
+def _match_release_asset(assets: list[dict], patterns: tuple[str, ...]) -> dict[str, Any] | None:
+    """Try asset regex patterns in priority order (lets non-UPX / exact matches win over fallbacks)."""
+    for pattern in patterns:
+        for asset in assets:
+            aname = str(asset.get("name", ""))
+            if re.search(pattern, aname, re.IGNORECASE):
+                return asset
+    return None
+
+
+def _update_github_release_exe(
         label: str,
         api_url: str,
-        asset_regex: str,
+        asset_patterns: tuple[str, ...],
         exe_name: str,
         dest_exe: Path,
         state_key: str,
@@ -509,7 +727,9 @@ def _update_github_zip_exe(
     download_url = fallback_url
     expected_sha256 = ""
 
-    cached = None if force else _get_fresh_cache_entry(state_key)
+    arch = get_normalized_arch()
+    cache_key = f"{state_key}_{'linux' if IS_LINUX else 'win'}_{arch}"
+    cached = None if force else _get_fresh_cache_entry(cache_key)
     use_cache = cached is not None and (dest_exe.exists() or bool(cached.get("download_url")))
     if use_cache and cached is not None:
         latest_ver = str(cached.get("latest", ""))
@@ -528,15 +748,13 @@ def _update_github_zip_exe(
                 if resp.status_code == 200:
                     data = resp.json()
                     latest_ver = str(data.get("tag_name", ""))
-                    for asset in data.get("assets", []):
-                        aname = str(asset.get("name", ""))
-                        if re.search(asset_regex, aname, re.IGNORECASE):
-                            download_url = str(asset.get("browser_download_url") or download_url)
-                            expected_sha256 = _extract_sha256_digest(asset)
-                            break
+                    matched = _match_release_asset(list(data.get("assets") or []), asset_patterns)
+                    if matched is not None:
+                        download_url = str(matched.get("browser_download_url") or download_url)
+                        expected_sha256 = _extract_sha256_digest(matched)
                     if latest_ver:
                         _set_cache_entry(
-                            state_key,
+                            cache_key,
                             {
                                 "latest": latest_ver,
                                 "download_url": download_url,
@@ -548,37 +766,45 @@ def _update_github_zip_exe(
 
     need_download = force or (not dest_exe.exists()) or (bool(latest_ver) and latest_ver != current_ver)
     if not need_download:
+        _make_executable(dest_exe)
         return True, f"{label} актуален ({current_ver or 'local'}).", dest_exe
 
     if not download_url:
         if dest_exe.exists():
+            _make_executable(dest_exe)
             return False, f"Не найден релиз {label}; используется локальная версия.", dest_exe
-        return False, f"Не удалось получить ссылку на {label}.", None
+        return False, f"Не удалось получить ссылку на {label} (архитектура: {arch}).", None
 
     tmp_dir = _get_app_tmp_dir(f"{exe_name.replace('.exe', '')}_")
-    zip_path = tmp_dir / "pkg.zip"
+    url_filename = download_url.split("?", 1)[0].rsplit("/", 1)[-1]
+    archive_ext = ".tar.gz" if url_filename.lower().endswith(".tar.gz") else (
+        ".tgz" if url_filename.lower().endswith(".tgz") else ".zip"
+    )
+    archive_path = tmp_dir / f"pkg{archive_ext}"
     extract_dir = tmp_dir / "extracted"
     tmp_exe: Path | None = None
 
     try:
-        _stream_download_with_progress(download_url, zip_path, f"Скачиваю {label} ({latest_ver or 'latest'})", console)
+        _stream_download_with_progress(download_url, archive_path, f"Скачиваю {label} ({latest_ver or 'latest'})",
+                                       console)
         if expected_sha256:
-            _verify_sha256(zip_path, expected_sha256)
+            _verify_sha256(archive_path, expected_sha256)
         else:
             logger.debug("No SHA-256 digest provided by GitHub API for %s; skipping checksum verification.", label)
 
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
+        _extract_archive(archive_path, extract_dir)
 
-        found = next(extract_dir.rglob(exe_name), None)
+        found = next((p for p in extract_dir.rglob(exe_name) if p.is_file()), None)
         if not found:
             raise RuntimeError(f"В архиве не найден {exe_name}")
 
-        tmp_exe = dest_exe.with_suffix(".exe.tmp")
+        tmp_exe = dest_exe.with_name(dest_exe.name + ".tmp")
         shutil.copy2(found, tmp_exe)
+        _make_executable(tmp_exe)
         if dest_exe.exists():
             _stop_own_binary(exe_name)
         os.replace(tmp_exe, dest_exe)
+        _make_executable(dest_exe)
         tmp_exe = None
 
         if latest_ver:
@@ -594,6 +820,7 @@ def _update_github_zip_exe(
             except OSError:
                 pass
         if dest_exe.exists():
+            _make_executable(dest_exe)
             return False, f"Ошибка обновления {label} ({exc}), используется локальная версия.", dest_exe
         return False, f"Не удалось скачать {label} ({exc}).", None
     finally:
@@ -601,39 +828,119 @@ def _update_github_zip_exe(
 
 
 def check_and_update_deno(force: bool = False, console: Console | None = None) -> tuple[bool, str, Path | None]:
-    return _update_github_zip_exe(
+    if IS_WINDOWS:
+        return _update_github_release_exe(
+            label="JS-рантайм Deno",
+            api_url=DENO_API_URL,
+            asset_patterns=(r"^deno-x86_64-pc-windows-msvc\.zip$",),
+            exe_name="deno.exe",
+            dest_exe=DENO_EXE,
+            state_key="deno_version",
+            fallback_url=DENO_ZIP_URL,
+            force=force,
+            console=console,
+        )
+
+    arch = get_normalized_arch()
+    deno_linux_map = {
+        "amd64": (r"^deno-x86_64-unknown-linux-gnu\.zip$",),
+        "arm64": (r"^deno-aarch64-unknown-linux-gnu\.zip$",),
+    }
+    patterns = deno_linux_map.get(arch)
+    if not patterns:
+        return False, f"JS-рантайм Deno не выпускается для архитектуры {arch} (пропущен).", None
+
+    return _update_github_release_exe(
         label="JS-рантайм Deno",
         api_url=DENO_API_URL,
-        asset_regex=r"^deno-x86_64-pc-windows-msvc\.zip$",
-        exe_name="deno.exe",
+        asset_patterns=patterns,
+        exe_name="deno",
         dest_exe=DENO_EXE,
         state_key="deno_version",
-        fallback_url=DENO_ZIP_URL,
         force=force,
         console=console,
     )
 
 
 def check_and_update_tg_proxy(force: bool = False, console: Console | None = None) -> tuple[bool, str, Path | None]:
-    return _update_github_zip_exe(
+    if IS_WINDOWS:
+        return _update_github_release_exe(
+            label="tg-ws-proxy-rs",
+            api_url=TG_PROXY_API_URL,
+            asset_patterns=(r"x86_64-pc-windows-gnu\.zip$",),
+            exe_name="tg-ws-proxy.exe",
+            dest_exe=TG_PROXY_EXE,
+            state_key="tg_proxy_version",
+            fallback_url=TG_PROXY_ZIP_URL,
+            force=force,
+            console=console,
+        )
+
+    arch = get_normalized_arch()
+    tg_linux_map = {
+        "amd64": (
+            r"^tg-ws-proxy-x86_64-unknown-linux-musl\.tar\.gz$",
+            r"^tg-ws-proxy-x86_64-unknown-linux-musl-upx\.tar\.gz$",
+        ),
+        "arm64": (
+            r"^tg-ws-proxy-aarch64-unknown-linux-musl\.tar\.gz$",
+            r"^tg-ws-proxy-aarch64-unknown-linux-musl-upx\.tar\.gz$",
+        ),
+        "armv7": (
+            r"^tg-ws-proxy-armv7-unknown-linux-musleabihf\.tar\.gz$",
+            r"^tg-ws-proxy-armv7-unknown-linux-musleabi\.tar\.gz$",
+            r"^tg-ws-proxy-armv7-unknown-linux-musleabihf-upx\.tar\.gz$",
+        ),
+        "mipsel": (
+            r"^tg-ws-proxy-mipsel-unknown-linux-musl\.tar\.gz$",
+            r"^tg-ws-proxy-mipsel-unknown-linux-musl-upx\.tar\.gz$",
+        ),
+        "mips": (
+            r"^tg-ws-proxy-mips-unknown-linux-musl\.tar\.gz$",
+            r"^tg-ws-proxy-mips-unknown-linux-musl-upx\.tar\.gz$",
+        ),
+    }
+    patterns = tg_linux_map.get(arch, (rf"{re.escape(arch)}.*unknown-linux-musl.*\.tar\.gz$",))
+    return _update_github_release_exe(
         label="tg-ws-proxy-rs",
         api_url=TG_PROXY_API_URL,
-        asset_regex=r"x86_64-pc-windows-gnu\.zip$",
-        exe_name="tg-ws-proxy.exe",
+        asset_patterns=patterns,
+        exe_name="tg-ws-proxy",
         dest_exe=TG_PROXY_EXE,
         state_key="tg_proxy_version",
-        fallback_url=TG_PROXY_ZIP_URL,
         force=force,
         console=console,
     )
 
 
 def check_and_update_usque(force: bool = False, console: Console | None = None) -> tuple[bool, str, Path | None]:
-    return _update_github_zip_exe(
+    if IS_WINDOWS:
+        return _update_github_release_exe(
+            label="usque (WARP MASQUE)",
+            api_url=USQUE_API_URL,
+            asset_patterns=(r"windows.*amd64.*\.zip$",),
+            exe_name="usque.exe",
+            dest_exe=USQUE_EXE,
+            state_key="usque_version",
+            force=force,
+            console=console,
+        )
+
+    arch = get_normalized_arch()
+    usque_linux_map = {
+        "amd64": (r"linux[_-]amd64.*\.zip$", r"linux[_-]x86_64.*\.zip$"),
+        "arm64": (r"linux[_-]arm64.*\.zip$", r"linux[_-]aarch64.*\.zip$"),
+        "armv7": (r"linux[_-]armv7.*\.zip$", r"linux[_-]armhf.*\.zip$", r"linux[_-]arm\b.*\.zip$"),
+        "386": (r"linux[_-]386.*\.zip$", r"linux[_-]i386.*\.zip$"),
+        "mips": (r"linux[_-]mips\b.*\.zip$",),
+        "mipsel": (r"linux[_-]mipsel.*\.zip$", r"linux[_-]mipsle.*\.zip$"),
+    }
+    patterns = usque_linux_map.get(arch, (rf"linux.*{re.escape(arch)}.*\.zip$",))
+    return _update_github_release_exe(
         label="usque (WARP MASQUE)",
         api_url=USQUE_API_URL,
-        asset_regex=r"windows.*amd64.*\.zip$",
-        exe_name="usque.exe",
+        asset_patterns=patterns,
+        exe_name="usque",
         dest_exe=USQUE_EXE,
         state_key="usque_version",
         force=force,
@@ -642,11 +949,33 @@ def check_and_update_usque(force: bool = False, console: Console | None = None) 
 
 
 def check_and_update_singbox(force: bool = False, console: Console | None = None) -> tuple[bool, str, Path | None]:
-    return _update_github_zip_exe(
+    if IS_WINDOWS:
+        return _update_github_release_exe(
+            label="sing-box",
+            api_url=SINGBOX_API_URL,
+            asset_patterns=(r"windows-amd64\.zip$",),
+            exe_name="sing-box.exe",
+            dest_exe=SINGBOX_EXE,
+            state_key="singbox_version",
+            force=force,
+            console=console,
+        )
+
+    arch = get_normalized_arch()
+    sb_linux_map = {
+        "amd64": (r"linux-amd64\.tar\.gz$",),
+        "arm64": (r"linux-arm64\.tar\.gz$",),
+        "armv7": (r"linux-armv7\.tar\.gz$",),
+        "386": (r"linux-386\.tar\.gz$",),
+        "mips": (r"linux-mips\.tar\.gz$", r"linux-mips-softfloat\.tar\.gz$"),
+        "mipsel": (r"linux-mipsel\.tar\.gz$", r"linux-mipsle\.tar\.gz$", r"linux-mipsle-softfloat\.tar\.gz$"),
+    }
+    patterns = sb_linux_map.get(arch, (rf"linux-{re.escape(arch)}\.tar\.gz$",))
+    return _update_github_release_exe(
         label="sing-box",
         api_url=SINGBOX_API_URL,
-        asset_regex=r"windows-amd64\.zip$",
-        exe_name="sing-box.exe",
+        asset_patterns=patterns,
+        exe_name="sing-box",
         dest_exe=SINGBOX_EXE,
         state_key="singbox_version",
         force=force,

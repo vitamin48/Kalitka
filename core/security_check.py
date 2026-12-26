@@ -3,12 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
-import winreg
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.settings import APP_DIR
+from core.platform_utils import IS_LINUX, IS_WINDOWS
+
+if IS_WINDOWS:
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +29,10 @@ class SecurityStatus:
     defender_enabled: bool | None
     defender_realtime: bool | None
     app_dir_excluded: bool | None
+    has_tun_dev: bool | None = None
+    has_nft: bool | None = None
+    has_nfqueue: bool | None = None
+    linux_issues: list[str] = field(default_factory=list)
 
     @property
     def sac_blocking(self) -> bool:
@@ -30,6 +40,8 @@ class SecurityStatus:
 
 
 def _read_sac_state() -> tuple[int | None, str]:
+    if not IS_WINDOWS or winreg is None:
+        return None, "Не применимо (Linux)"
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SAC_REG_PATH, 0, winreg.KEY_READ) as key:
             val, _ = winreg.QueryValueEx(key, SAC_REG_VALUE)
@@ -50,6 +62,8 @@ def _read_sac_state() -> tuple[int | None, str]:
 
 
 def _read_defender_status(target_dir: Path) -> tuple[bool | None, bool | None, bool | None]:
+    if not IS_WINDOWS:
+        return None, None, None
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
         "$st = Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled;"
@@ -93,7 +107,55 @@ def _read_defender_status(target_dir: Path) -> tuple[bool | None, bool | None, b
         return None, None, None
 
 
+def _check_linux_kernel_capabilities() -> tuple[bool, bool, bool, list[str]]:
+    """Check /dev/net/tun, nft (nftables), and nfnetlink_queue kernel support on Linux."""
+    issues: list[str] = []
+
+    has_tun = Path("/dev/net/tun").exists()
+    if not has_tun and shutil.which("modprobe") and os.geteuid() == 0:
+        subprocess.run(["modprobe", "tun"], capture_output=True, timeout=5)
+        has_tun = Path("/dev/net/tun").exists()
+    if not has_tun:
+        issues.append("Не найден /dev/net/tun (необходим для WARP/Подписки sing-box TUN).")
+
+    has_nft = shutil.which("nft") is not None
+    if not has_nft:
+        issues.append("Не установлена утилита nft (пакет nftables — необходим для nfqws2/YouTube).")
+
+    has_nfq = Path("/proc/net/netfilter/nfnetlink_queue").exists()
+    if not has_nfq and shutil.which("modprobe") and os.geteuid() == 0:
+        subprocess.run(["modprobe", "nfnetlink_queue"], capture_output=True, timeout=5)
+        has_nfq = Path("/proc/net/netfilter/nfnetlink_queue").exists()
+    if not has_nfq:
+        try:
+            ls = subprocess.run(["lsmod"], capture_output=True, text=True, timeout=4)
+            if "nfnetlink_queue" in (ls.stdout or ""):
+                has_nfq = True
+        except Exception:
+            pass
+    if not has_nfq:
+        issues.append("Модуль ядра nfnetlink_queue не загружен (возможен сбой nfqws2; в WSL2 это ограничение ядра).")
+
+    return has_tun, has_nft, has_nfq, issues
+
+
 def get_security_status() -> SecurityStatus:
+    if IS_LINUX:
+        has_tun, has_nft, has_nfq, issues = _check_linux_kernel_capabilities()
+        status = SecurityStatus(
+            sac_state=None,
+            sac_label=f"Linux (TUN={'OK' if has_tun else 'НЕТ'}, nft={'OK' if has_nft else 'НЕТ'}, NFQ={'OK' if has_nfq else 'НЕТ'})",
+            defender_enabled=None,
+            defender_realtime=None,
+            app_dir_excluded=None,
+            has_tun_dev=has_tun,
+            has_nft=has_nft,
+            has_nfqueue=has_nfq,
+            linux_issues=issues,
+        )
+        logger.info("Linux environment check: %s", status)
+        return status
+
     sac_state, sac_label = _read_sac_state()
     av_enabled, rt_enabled, excluded = _read_defender_status(APP_DIR)
     status = SecurityStatus(
@@ -108,6 +170,8 @@ def get_security_status() -> SecurityStatus:
 
 
 def add_defender_exclusion(target_dir: Path = APP_DIR) -> tuple[bool, str]:
+    if not IS_WINDOWS:
+        return True, "На Linux исключения Защитника Windows не требуются."
     target_dir.mkdir(parents=True, exist_ok=True)
     escaped = str(target_dir.resolve()).replace("'", "''")
     ps_cmd = f"Add-MpPreference -ExclusionPath '{escaped}'"
@@ -132,6 +196,8 @@ def add_defender_exclusion(target_dir: Path = APP_DIR) -> tuple[bool, str]:
 
 
 def remove_defender_exclusion(target_dir: Path = APP_DIR) -> tuple[bool, str]:
+    if not IS_WINDOWS:
+        return True, "На Linux исключения Защитника Windows не требуются."
     escaped = str(target_dir.resolve()).replace("'", "''")
     ps_cmd = f"Remove-MpPreference -ExclusionPath '{escaped}' -ErrorAction SilentlyContinue"
     try:
@@ -153,6 +219,8 @@ def remove_defender_exclusion(target_dir: Path = APP_DIR) -> tuple[bool, str]:
 
 
 def open_smart_app_control_settings() -> None:
+    if not IS_WINDOWS:
+        return
     try:
         os.startfile("windowsdefender://appbrowser")
     except Exception:
