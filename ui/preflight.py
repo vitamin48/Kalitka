@@ -12,6 +12,7 @@ from core.dns_helper import (
     heal_network_adapter,
     probe_working_doh_provider,
 )
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.process_guard import (
     check_competitors,
     get_active_foreign_tun_adapters,
@@ -109,7 +110,7 @@ def ensure_no_active_foreign_tun() -> bool:
         console.print(
             f"\n[bold yellow][!] Обнаружен активный VPN-адаптер с маршрутом в интернет: {tun_list}[/bold yellow]")
         console.print(
-            "[yellow]Одновременная работа с нашим туннелем может вызвать конфликт маршрутов Windows.[/yellow]"
+            "[yellow]Одновременная работа с нашим туннелем может вызвать конфликт маршрутов.[/yellow]"
         )
 
         choice = select_menu(
@@ -160,6 +161,17 @@ def ensure_no_competitors(allow_own_winws2: bool = False, interactive_kill: bool
 
 
 def ensure_sac_allows_execution(sec: SecurityStatus, strict_auto: bool = False) -> bool:
+    if IS_LINUX:
+        relevant_issues = list(sec.linux_issues)
+        if not relevant_issues:
+            return True
+        console.print("\n[bold yellow][!] Предупреждения среды Linux:[/bold yellow]")
+        for issue in relevant_issues:
+            console.print(f"  • [yellow]{issue}[/yellow]")
+        if strict_auto:
+            return confirm_menu("Всё равно продолжить настройку?", default=True, console=console)
+        return True
+
     if not sec.sac_blocking:
         return True
     console.print("\n[bold red]ВНИМАНИЕ: Включён Smart App Control![/bold red]")
@@ -173,7 +185,9 @@ def ensure_sac_allows_execution(sec: SecurityStatus, strict_auto: bool = False) 
 
 
 def ensure_defender_exclusion_auto() -> None:
-    """Automatically add APP_DIR to Windows Defender exclusions (with clear console and log notice)."""
+    """Automatically add APP_DIR to Windows Defender exclusions (Windows only)."""
+    if not IS_WINDOWS:
+        return
     sec = get_security_status()
     if sec.defender_realtime and sec.app_dir_excluded is False:
         ok, msg = add_defender_exclusion(APP_DIR)
@@ -208,15 +222,16 @@ def ensure_dns_ready() -> bool:
                 doh_choice = probed[0]
         if adapter and doh_choice:
             provider_label = DOH_PROVIDERS[doh_choice]["label"]
-            if confirm_menu(f"Включить {provider_label} (DoH) на '{adapter.alias}' автоматически?", default=True,
-                            console=console):
+            proto_note = "DoT" if IS_LINUX else "DoH"
+            if confirm_menu(f"Включить {provider_label} ({proto_note}) на '{adapter.alias}' автоматически?",
+                            default=True, console=console):
                 _, logs = enable_windows_doh(adapter, provider=doh_choice)
                 for line in logs:
                     console.print(f"  [cyan]• {line}[/cyan]")
                 time.sleep(1.0)
                 diag2 = diagnose_youtube_dns("www.youtube.com")
                 if diag2.ok:
-                    console.print(f"[green][OK][/green] DNS исправлен через DoH: {', '.join(diag2.system_ips[:2])}")
+                    console.print(f"[green][OK][/green] DNS исправлен: {', '.join(diag2.system_ips[:2])}")
                     return True
         return confirm_menu("Продолжить без исправления DNS?", default=False, console=console)
 

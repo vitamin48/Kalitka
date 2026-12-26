@@ -5,6 +5,8 @@ import os
 import queue
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -15,6 +17,8 @@ from rich.console import Console
 from bench.tester import DeepTestResult, YouTubeDeepTester
 from config.settings import BLOCKCHECK_LOG_FILE
 from core.engine import Winws2Engine
+from core.linux_firewall import remove_kalitka_nftables
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.updater import BundlePaths
 
 logger = logging.getLogger(__name__)
@@ -42,7 +46,6 @@ def parse_blockcheck2_strategies(output_lines: list[str]) -> list[list[str]]:
         m = re.search(r"((?:--(?:payload|out-range|in-range|in-seq|out-seq|ip-id|lua-desync|blob)=\S+\s*)+)", clean)
         fragment = m.group(1).strip() if m else clean[idx:].strip()
 
-        # Strip blockcheck domain/curl labels if trailing text exists
         tokens: list[str] = []
         try:
             parts = shlex.split(fragment)
@@ -52,7 +55,8 @@ def parse_blockcheck2_strategies(output_lines: list[str]) -> list[list[str]]:
         for tok in parts:
             if tok.startswith("--"):
                 if tok.startswith(
-                        ("--wf-", "--lua-init=", "--filter-tcp=", "--filter-udp=", "--filter-l7=", "--hostlist")):
+                        ("--wf-", "--qnum=", "--fwmark=", "--lua-init=", "--filter-tcp=", "--filter-udp=",
+                         "--filter-l7=", "--hostlist")):
                     continue
                 tokens.append(tok)
 
@@ -69,6 +73,20 @@ def parse_blockcheck2_strategies(output_lines: list[str]) -> list[list[str]]:
 def _stop_proc(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
+    if IS_LINUX:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            return
+        except Exception:
+            pass
     try:
         proc.terminate()
         proc.wait(timeout=3.0)
@@ -86,36 +104,55 @@ def run_blockcheck2_for_youtube(
         console: Console,
         target_domain: str = "www.youtube.com",
 ) -> tuple[list[str] | None, DeepTestResult | None]:
-    """Approach 2: Run official bol-van blockcheck2.sh via Cygwin against YouTube and verify winner."""
-    if not bundle.cygwin_bash or not bundle.blockcheck2_sh:
-        console.print("[red]В скачанном zapret-win-bundle не найден Cygwin bash.exe или blockcheck2.sh.[/red]")
-        logger.error("Missing cygwin_bash=%s or blockcheck2_sh=%s", bundle.cygwin_bash, bundle.blockcheck2_sh)
+    """Approach 2: Run official bol-van blockcheck2.sh (via Cygwin on Windows or native bash on Linux) and verify winner."""
+    if not bundle.blockcheck2_sh:
+        console.print("[red]В скачанном zapret2 не найден blockcheck2.sh.[/red]")
+        logger.error("Missing blockcheck2_sh=%s", bundle.blockcheck2_sh)
         return None, None
 
-    bc2_posix = _to_cygwin_mixed_path(bundle.blockcheck2_sh)
-    bash_cmd = (
-        f'BATCH=1 DOMAINS="{target_domain}" CURL_CMD=1 SKIP_DNSCHECK=1 '
-        f'ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 '
-        f'"{bc2_posix}"'
-    )
+    if IS_WINDOWS:
+        if not bundle.cygwin_bash:
+            console.print("[red]В скачанном zapret-win-bundle не найден Cygwin bash.exe.[/red]")
+            logger.error("Missing cygwin_bash=%s", bundle.cygwin_bash)
+            return None, None
+        bc2_posix = _to_cygwin_mixed_path(bundle.blockcheck2_sh)
+        bash_cmd = (
+            f'BATCH=1 DOMAINS="{target_domain}" CURL_CMD=1 SKIP_DNSCHECK=1 '
+            f'ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 '
+            f'"{bc2_posix}"'
+        )
+        launch_cmd = [str(bundle.cygwin_bash), "-l", "-c", bash_cmd]
+        launch_cwd = str(bundle.cygwin_bash.parent)
+        env = os.environ.copy()
+        env["CHERE_INVOKING"] = "1"
+    else:
+        bash_bin = shutil.which("bash") or "/bin/bash"
+        remove_kalitka_nftables()
+        bc2_path = str(bundle.blockcheck2_sh.resolve())
+        bash_cmd = (
+            f'BATCH=1 DOMAINS="{target_domain}" CURL_CMD=1 SKIP_DNSCHECK=1 '
+            f'ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 '
+            f'FWTYPE=nftables "{bc2_path}"'
+        )
+        launch_cmd = [bash_bin, "-c", bash_cmd]
+        launch_cwd = str(bundle.blockcheck2_sh.parent)
+        env = os.environ.copy()
 
     console.print(f"[cyan]Запуск официального blockcheck2.sh для {target_domain} (может занять 2–6 минут)...[/cyan]")
     console.print(f"[dim]Полный лог сохраняется в: {BLOCKCHECK_LOG_FILE}[/dim]\n")
-    logger.info("Starting Cygwin blockcheck2: %s -l -c %s", bundle.cygwin_bash, bash_cmd)
-
-    env = os.environ.copy()
-    env["CHERE_INVOKING"] = "1"
+    logger.info("Starting blockcheck2: %s", launch_cmd)
 
     output_lines: list[str] = []
     proc = subprocess.Popen(
-        [str(bundle.cygwin_bash), "-l", "-c", bash_cmd],
-        cwd=str(bundle.cygwin_bash.parent),
+        launch_cmd,
+        cwd=launch_cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=env,
+        start_new_session=IS_LINUX,
     )
 
     line_queue: queue.Queue[str | None] = queue.Queue()
@@ -199,7 +236,7 @@ def run_blockcheck2_for_youtube(
                 udp_args=["--payload=quic_initial", "--lua-desync=fake:blob=fake_default_quic:repeats=6"],
             )
             time.sleep(1.2)
-            res = tester.run_deep_test() if engine.is_running() else DeepTestResult(error="winws2 exited")
+            res = tester.run_deep_test() if engine.is_running() else DeepTestResult(error="dpi-engine exited")
         finally:
             engine.stop()
             time.sleep(0.4)

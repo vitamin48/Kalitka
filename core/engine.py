@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Callable
 
 from config.settings import WINWS2_DEBUG_LOG
+from core.linux_firewall import DEFAULT_FWMARK, DEFAULT_NFQ_NUM, apply_kalitka_nftables, remove_kalitka_nftables
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.updater import BundlePaths
 
 logger = logging.getLogger(__name__)
@@ -20,15 +22,25 @@ def build_winws2_args(
         raw_args: list[str] | None = None,
         debug_log: Path | None = None,
 ) -> list[str]:
-    """Build strict YouTube-only command-line arguments for winws2.exe."""
-    args: list[str] = [
-        "--wf-tcp-out=80,443",
-        "--wf-udp-out=443",
-        "--ctrack-disable=0",
-        f"--lua-init=@{bundle.lua_lib}",
-        f"--lua-init=@{bundle.lua_antidpi}",
-        f"--lua-init=@{bundle.lua_auto}",
-    ]
+    """Build strict DPI-bypass command-line arguments for winws2.exe (Windows) or nfqws2 (Linux)."""
+    if IS_LINUX:
+        args: list[str] = [
+            f"--qnum={DEFAULT_NFQ_NUM}",
+            f"--fwmark={hex(DEFAULT_FWMARK)}",
+            "--ctrack-disable=0",
+            f"--lua-init=@{bundle.lua_lib}",
+            f"--lua-init=@{bundle.lua_antidpi}",
+            f"--lua-init=@{bundle.lua_auto}",
+        ]
+    else:
+        args = [
+            "--wf-tcp-out=80,443",
+            "--wf-udp-out=443",
+            "--ctrack-disable=0",
+            f"--lua-init=@{bundle.lua_lib}",
+            f"--lua-init=@{bundle.lua_antidpi}",
+            f"--lua-init=@{bundle.lua_auto}",
+        ]
 
     if debug_log is not None:
         args.append(f"--debug=@{debug_log}")
@@ -61,7 +73,7 @@ def build_winws2_args(
 
 
 class Winws2Engine:
-    """Lifecycle manager for winws2.exe subprocess with full diagnostic logging."""
+    """Lifecycle manager for winws2.exe (Windows) / nfqws2 + nftables (Linux) subprocess."""
 
     def __init__(self, bundle: BundlePaths) -> None:
         self.bundle = bundle
@@ -84,6 +96,11 @@ class Winws2Engine:
         if self.is_running():
             self.stop()
 
+        if IS_LINUX:
+            nft_ok, nft_msg = apply_kalitka_nftables()
+            if not nft_ok:
+                raise RuntimeError(nft_msg)
+
         debug_path = WINWS2_DEBUG_LOG if enable_debug_log else None
         if debug_path and debug_path.exists():
             try:
@@ -101,20 +118,26 @@ class Winws2Engine:
             debug_log=debug_path,
         )
         cmd = [str(self.bundle.winws2_exe)] + cli_args
-        logger.info("Starting winws2.exe: %s", subprocess.list2cmdline(cmd))
+        logger.info("Starting %s: %s", self.bundle.winws2_exe.name, subprocess.list2cmdline(cmd))
 
         self._stop_event.clear()
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.process = subprocess.Popen(
-            cmd,
-            cwd=str(self.bundle.winws2_exe.parent),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=creationflags,
-        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+        try:
+            self.process = subprocess.Popen(
+                cmd,
+                cwd=str(self.bundle.winws2_exe.parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+                start_new_session=IS_LINUX,
+            )
+        except Exception:
+            if IS_LINUX:
+                remove_kalitka_nftables()
+            raise
 
         def _pump() -> None:
             assert self.process is not None and self.process.stdout is not None
@@ -123,7 +146,7 @@ class Winws2Engine:
                     break
                 line = raw_line.rstrip("\r\n")
                 if line:
-                    logger.debug("[winws2] %s", line)
+                    logger.debug("[dpi-engine] %s", line)
                     if on_line is not None:
                         on_line(line)
 
@@ -135,17 +158,21 @@ class Winws2Engine:
         if self.process is not None:
             pid = self.process.pid
             if self.process.poll() is None:
-                logger.info("Stopping winws2.exe (PID=%s)...", pid)
+                logger.info("Stopping %s (PID=%s)...", self.bundle.winws2_exe.name, pid)
                 try:
                     self.process.terminate()
                     self.process.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    logger.warning("winws2.exe (PID=%s) did not terminate gracefully, killing...", pid)
+                    logger.warning("%s (PID=%s) did not terminate gracefully, killing...",
+                                   self.bundle.winws2_exe.name, pid)
                     self.process.kill()
                     self.process.wait(timeout=2.0)
             rc = self.process.returncode
-            logger.info("winws2.exe exited with code %s", rc)
+            logger.info("%s exited with code %s", self.bundle.winws2_exe.name, rc)
             self.process = None
+
+        if IS_LINUX:
+            remove_kalitka_nftables()
 
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=1.5)

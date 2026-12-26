@@ -24,15 +24,30 @@ from config.settings import (
     save_state,
 )
 from core.dns_helper import DOH_PROVIDERS, probe_working_doh_provider
+from core.platform_utils import IS_LINUX
 from core.updater import GEO_RULESETS, RU_RULESETS, load_geosite_catalog
 
 logger = logging.getLogger(__name__)
 
-TELEGRAM_PROCESS_NAMES = [
-    "Telegram.exe",
-    "AyuGram.exe",
-    "Unigram.exe",
-]
+if IS_LINUX:
+    BYPASS_ALL_PROCESS_NAMES = ["usque", "nfqws2", "tg-ws-proxy", "deno"]
+    BYPASS_FULL_VPN_PROCESS_NAMES = ["usque", "deno"]
+    TELEGRAM_PROCESS_NAMES = [
+        "Telegram",
+        "telegram-desktop",
+        "ayugram-desktop",
+        "AyuGram",
+        "Unigram",
+        "kotatogram-desktop",
+    ]
+else:
+    BYPASS_ALL_PROCESS_NAMES = ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"]
+    BYPASS_FULL_VPN_PROCESS_NAMES = ["usque.exe", "deno.exe"]
+    TELEGRAM_PROCESS_NAMES = [
+        "Telegram.exe",
+        "AyuGram.exe",
+        "Unigram.exe",
+    ]
 
 TELEGRAM_DOMAINS = [
     "telegram.org",
@@ -284,7 +299,7 @@ def _build_warp_config(state: dict, enabled_modules: list[str], dns_provider: st
         {"action": "sniff"},
         # Critical anti-loop rule: keep our own binaries (and their DNS queries) outside sing-box TUN
         {
-            "process_name": ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"],
+            "process_name": BYPASS_ALL_PROCESS_NAMES,
             "outbound": "direct",
         },
         {"protocol": "dns", "action": "hijack-dns"},
@@ -304,7 +319,7 @@ def _build_warp_config(state: dict, enabled_modules: list[str], dns_provider: st
     dns_rules.append({"domain_suffix": TELEGRAM_DOMAINS, "query_type": ["A", "AAAA"], "server": "dns-fakeip"})
 
     # Direct Telegram app TCP+UDP (fallback DC1/DC5/calls) through WARP;
-    # 127.0.0.1:1443 hits ip_is_private->direct and tg-ws-proxy.exe hits process_name->direct
+    # 127.0.0.1:1443 hits ip_is_private->direct and tg-ws-proxy hits process_name->direct
     route_rules.append({"process_name": TELEGRAM_PROCESS_NAMES, "outbound": "warp-out"})
     route_rules.append({"ip_cidr": TELEGRAM_IP_CIDRS, "outbound": "warp-out"})
     if "telegram" in enabled_modules:
@@ -395,7 +410,7 @@ def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str
 
     if geo_mode == "full":
         # Mode A: ALL traffic via subscription VPN (except LAN and helper binaries)
-        route_rules.append({"process_name": ["usque.exe", "deno.exe"], "outbound": "direct"})
+        route_rules.append({"process_name": BYPASS_FULL_VPN_PROCESS_NAMES, "outbound": "direct"})
         route_rules.append({"protocol": "dns", "action": "hijack-dns"})
         route_rules.append({"ip_is_private": True, "outbound": "direct"})
         if geo_tags:
@@ -413,7 +428,7 @@ def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str
 
     # Modes B ("smart") and C ("geo_only") share anti-loop, DNS hijack, private IPs, and geoblock rules
     route_rules.append({
-        "process_name": ["usque.exe", "winws2.exe", "tg-ws-proxy.exe", "deno.exe"],
+        "process_name": BYPASS_ALL_PROCESS_NAMES,
         "outbound": "direct",
     })
     route_rules.append({"protocol": "dns", "action": "hijack-dns"})
@@ -526,7 +541,7 @@ def write_singbox_config(
 
 def validate_singbox_config(config_path: Path = SINGBOX_CONFIG_FILE) -> tuple[bool, str]:
     if not SINGBOX_EXE.exists():
-        return False, "sing-box.exe не найден."
+        return False, "sing-box не найден."
     try:
         res = subprocess.run(
             [str(SINGBOX_EXE), "check", "-c", str(config_path)],

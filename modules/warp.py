@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import socket
 import subprocess
 import time
@@ -20,6 +22,7 @@ from config.settings import (
     save_state,
 )
 from core.engine import Winws2Engine
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.ui_widgets import select_menu
 from core.updater import BundlePaths
 
@@ -65,6 +68,12 @@ class WarpProfileResult:
     colo: str = "-"
     loc: str = "-"
     speed_mbps: float = 0.0
+
+
+def _curl_bin() -> str:
+    if IS_WINDOWS:
+        return "curl.exe"
+    return shutil.which("curl") or "curl"
 
 
 def _is_port_free(port: int) -> bool:
@@ -135,7 +144,7 @@ def _run_usque_register(timeout_sec: int = 12) -> bool:
 
 
 def _lazy_fetch_bundle_for_warp_reg(console: Console) -> BundlePaths | None:
-    """Download zapret-win-bundle (with Defender exclusion) only when direct WARP registration fails."""
+    """Download zapret2 (with Defender exclusion on Windows) only when direct WARP registration fails."""
     from core.security_check import add_defender_exclusion, get_security_status
     from core.updater import check_and_update_bundle, discover_bundle_paths
 
@@ -144,7 +153,7 @@ def _lazy_fetch_bundle_for_warp_reg(console: Console) -> BundlePaths | None:
         return existing
 
     sec = get_security_status()
-    if sec.defender_realtime and sec.app_dir_excluded is False:
+    if IS_WINDOWS and sec.defender_realtime and sec.app_dir_excluded is False:
         ok, msg = add_defender_exclusion(APP_DIR)
         if ok:
             logger.info("Auto-added Windows Defender exclusion for %s", APP_DIR)
@@ -160,13 +169,13 @@ def _lazy_fetch_bundle_for_warp_reg(console: Console) -> BundlePaths | None:
 
 
 def ensure_warp_registered(bundle: BundlePaths | None, console: Console) -> bool:
-    """Register WARP config.json: direct -> lazy winws2.exe bypass -> manual VPN prompt fallback."""
+    """Register WARP config.json: direct -> lazy zapret2 DPI bypass -> manual VPN prompt fallback."""
     if WARP_CONFIG_FILE.exists():
         console.print("[green][OK][/green] Найден сохранённый конфиг Cloudflare WARP.")
         return True
 
     if not USQUE_EXE.exists():
-        console.print("[red]usque.exe не найден.[/red]")
+        console.print("[red]usque не найден.[/red]")
         return False
 
     console.print("[cyan][*] Шаг 1: Прямая регистрация Cloudflare WARP (таймаут 12 сек)...[/cyan]")
@@ -174,15 +183,16 @@ def ensure_warp_registered(bundle: BundlePaths | None, console: Console) -> bool
         console.print("[green][OK] Регистрация WARP выполнена напрямую![/green]")
         return True
 
+    engine_name = "nfqws2" if IS_LINUX else "winws2.exe"
     console.print(
-        "[yellow][!] Прямой доступ к api.cloudflareclient.com заблокирован. Пробую бесплатный обход через winws2.exe...[/yellow]")
+        f"[yellow][!] Прямой доступ к api.cloudflareclient.com заблокирован. Пробую бесплатный обход через {engine_name}...[/yellow]")
     if bundle is None:
         bundle = _lazy_fetch_bundle_for_warp_reg(console)
 
     if bundle is not None:
         engine = Winws2Engine(bundle)
         for name, tcp_args in REG_STRATEGIES:
-            console.print(f"  [*] winws2 [{name}] ...")
+            console.print(f"  [*] {engine_name} [{name}] ...")
             raw_args = [
                 "--filter-tcp=443",
                 "--filter-l7=tls",
@@ -194,19 +204,18 @@ def ensure_warp_registered(bundle: BundlePaths | None, console: Console) -> bool
                 time.sleep(1.2)
                 if engine.is_running() and _run_usque_register(timeout_sec=15):
                     console.print(
-                        f"[green][OK] Бесплатная регистрация WARP через winws2 [{name}] прошла успешно![/green]")
+                        f"[green][OK] Бесплатная регистрация WARP через {engine_name} [{name}] прошла успешно![/green]")
                     return True
                 console.print("    [dim][FAIL] стратегия не пробила api.cloudflareclient.com[/dim]")
             except Exception as exc:
-                logger.warning("winws2 WARP reg strategy %s failed: %s", name, exc)
+                logger.warning("%s WARP reg strategy %s failed: %s", engine_name, name, exc)
             finally:
                 engine.stop()
                 time.sleep(0.4)
 
     while True:
         console.print("\n[yellow][!] Не удалось зарегистрировать WARP автоматически.[/yellow]")
-        ans = Prompt.ask("Включите свой VPN (например, Happ) на 10 секунд и нажмите Enter (или 'q' для отмены)",
-                         default="")
+        ans = Prompt.ask("Включите свой VPN на 10 секунд и нажмите Enter (или 'q' для отмены)", default="")
         if ans.strip().lower() == "q":
             return False
         if _run_usque_register(timeout_sec=15):
@@ -216,9 +225,10 @@ def ensure_warp_registered(bundle: BundlePaths | None, console: Console) -> bool
 
 def check_warp_via_socks(socks_port: int, measure_speed: bool = False) -> tuple[bool, str, str, float]:
     proxy_url = f"socks5h://127.0.0.1:{socks_port}"
+    curl = _curl_bin()
     try:
         res = subprocess.run(
-            ["curl.exe", "-sS", "--max-time", "7", "-x", proxy_url, "https://cloudflare.com/cdn-cgi/trace"],
+            [curl, "-sS", "--max-time", "7", "-x", proxy_url, "https://cloudflare.com/cdn-cgi/trace"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -239,7 +249,7 @@ def check_warp_via_socks(socks_port: int, measure_speed: bool = False) -> tuple[
         if measure_speed:
             sp = subprocess.run(
                 [
-                    "curl.exe", "-s", "-o", "NUL", "-w", "%{speed_download}",
+                    curl, "-s", "-o", os.devnull, "-w", "%{speed_download}",
                     "--max-time", "16", "-x", proxy_url,
                     "https://speed.cloudflare.com/__down?bytes=8000000",
                 ],
@@ -275,9 +285,15 @@ def _test_single_warp_sni(sni: str, http2: bool, remote_port: int, local_port: i
     if http2:
         cmd.append("--http2")
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
     with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
+            start_new_session=IS_LINUX,
+        )
         try:
             if not _wait_port_open(local_port, 5.0):
                 return result
