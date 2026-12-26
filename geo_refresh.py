@@ -15,6 +15,7 @@ from config.settings import (
     GEO_LOCK_FILE,
     GEO_LOG_FILE,
     GEO_OUTBOUNDS_FILE,
+    SINGBOX_EXE,
     ensure_app_dirs,
     load_state,
 )
@@ -158,8 +159,9 @@ def main() -> int:
                         int(FAILURE_BACKOFF_SEC))
             return 0
 
+        sb_key = SINGBOX_EXE.name
         status = get_combine_status()
-        sb_pids = status.get("sing-box.exe") or []
+        sb_pids = status.get(sb_key) or []
         sb_uptime = _get_singbox_uptime_sec(sb_pids)
 
         last_updated = float(state.get("geo_last_updated") or 0.0)
@@ -226,7 +228,7 @@ def main() -> int:
             logger.error("Generated sing-box config failed validation: %s", v_msg)
             return 1
 
-        if get_combine_status().get("sing-box.exe"):
+        if get_combine_status().get(sb_key):
             r_ok, r_msg = restart_singbox_only(fresh_mods, tunnel_mode="geo")
             logger.info("sing-box reload result: ok=%s msg=%s", r_ok, r_msg)
         else:

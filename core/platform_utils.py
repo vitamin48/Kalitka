@@ -7,6 +7,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from rich.console import Console
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +146,7 @@ def run_as_real_user(
 
 
 def open_url_in_user_session(url: str) -> bool:
-    """Open an http(s) or tg:// URI in the user's desktop browser / Telegram client."""
+    """Open an http(s), file path, or tg:// URI in the user's desktop browser / Telegram client."""
     if IS_WINDOWS:
         try:
             os.startfile(url)
@@ -159,6 +163,42 @@ def open_url_in_user_session(url: str) -> bool:
         if not has_linux_gui() or not shutil.which("xdg-open"):
             return False
         return run_as_real_user(["xdg-open", url], background=True)
+
+    return False
+
+
+def edit_text_file(file_path: Path, console: Console) -> bool:
+    """Open a text file in Notepad (Windows) or $EDITOR / nano / vi (Linux)."""
+    if IS_WINDOWS:
+        from core.ui_widgets import pause_enter
+
+        try:
+            subprocess.Popen(["notepad.exe", str(file_path)])
+            pause_enter(console, f"Отредактируйте {file_path.name} в Блокноте, сохраните и нажмите Enter...")
+            return True
+        except Exception as exc:
+            console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")
+            return False
+
+    if IS_LINUX:
+        editor = (os.environ.get("EDITOR") or "").strip()
+        if editor and not shutil.which(editor):
+            editor = ""
+        if not editor:
+            for cand in ("nano", "vim", "vi"):
+                found = shutil.which(cand)
+                if found:
+                    editor = found
+                    break
+        if not editor:
+            console.print(f"[yellow]Текстовый редактор не найден. Отредактируйте файл вручную: {file_path}[/yellow]")
+            return False
+        try:
+            res = subprocess.run([editor, str(file_path)])
+            return res.returncode == 0
+        except Exception as exc:
+            console.print(f"[red]Не удалось открыть редактор {editor}: {exc}[/red]")
+            return False
 
     return False
 

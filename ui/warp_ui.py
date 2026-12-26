@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import subprocess
-
 from config.settings import GEO_OUTBOUNDS_FILE, RUNTIME_DOMAINS_WARP, WARP_CONFIG_FILE, load_state, save_state
 from core.orchestrator import (
     get_active_tunnel,
@@ -26,7 +24,8 @@ from core.orchestrator import (
     stop_youtube_only,
     update_autostart_scripts_if_installed,
 )
-from core.ui_widgets import confirm_menu, offer_open_tg_link, pause_enter, select_menu
+from core.platform_utils import edit_text_file
+from core.ui_widgets import confirm_menu, offer_open_tg_link, select_menu
 from core.updater import discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import get_tg_proxy_link
@@ -445,7 +444,7 @@ def handle_services_control_menu() -> None:
 
 
 def handle_warp_control_menu() -> None:
-    """Explicit Start / Stop / Restart menu for WARP only (leaves winws2 & tg-ws-proxy untouched)."""
+    """Explicit Start / Stop / Restart menu for WARP only."""
     while True:
         state = load_state()
         modules = get_active_modules(state)
@@ -515,7 +514,7 @@ def handle_warp_settings_submenu(modules: list[str] | None = None) -> None:
                 ("switch_sni", "Быстро переключить SNI из сохранённых (топ-3)"),
                 ("tune", "Подобрать SNI заново (без удаления warp_config.json)"),
                 ("geosite", "Изменить расширенные списки заблокированных сайтов"),
-                ("edit_domains", f"Открыть {RUNTIME_DOMAINS_WARP.name} в Блокноте"),
+                ("edit_domains", f"Открыть {RUNTIME_DOMAINS_WARP.name}"),
                 ("back", "Назад"),
             ],
             default_index=0,
@@ -566,10 +565,7 @@ def handle_warp_settings_submenu(modules: list[str] | None = None) -> None:
                 if ok and tunnel == "warp":
                     _offer_restart_warp_if_running(cur_mods, "Перезапустить WARP, чтобы применить новые списки?")
         elif sub == "edit_domains":
-            try:
-                subprocess.Popen(["notepad.exe", str(RUNTIME_DOMAINS_WARP)])
-                pause_enter(console,
-                            "Отредактируйте файл в Блокноте, сохраните и нажмите Enter для пересборки sing-box...")
+            if edit_text_file(RUNTIME_DOMAINS_WARP, console):
                 fresh_state = load_state()
                 fresh_mods = get_active_modules(fresh_state)
                 tunnel = get_active_tunnel(fresh_state)
@@ -583,5 +579,3 @@ def handle_warp_settings_submenu(modules: list[str] | None = None) -> None:
                                                        "Перезапустить WARP, чтобы применить обновлённый список доменов?")
                     elif ok and tunnel == "geo" and is_geo_running(fresh_state):
                         restart_singbox_only(fresh_mods, tunnel_mode="geo")
-            except Exception as exc:
-                console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")

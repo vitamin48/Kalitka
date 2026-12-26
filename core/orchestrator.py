@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -19,6 +23,8 @@ from config.settings import (
     GEO_OUTBOUNDS_FILE,
     GEO_TASK_NAME,
     LAUNCH_VBS,
+    LINUX_BG_RUNNER_SH,
+    LINUX_BG_STOP_SH,
     LOGS_DIR,
     PROJECT_ROOT,
     RUNTIME_DOMAINS_DISCORD,
@@ -34,6 +40,8 @@ from config.settings import (
     save_state,
 )
 from core.engine import Winws2Engine, build_winws2_args
+from core.linux_firewall import apply_kalitka_nftables, remove_kalitka_nftables, render_kalitka_nft_script
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.updater import BundlePaths, discover_bundle_paths
 from modules.discord import build_discord_raw_args
 from modules.router_singbox import write_singbox_config
@@ -43,8 +51,14 @@ from modules.youtube import build_youtube_raw_args
 
 logger = logging.getLogger(__name__)
 
-OUR_BINARIES = ("winws2.exe", "tg-ws-proxy.exe", "usque.exe", "sing-box.exe")
-ALL_APP_BINARIES = (*OUR_BINARIES, "deno.exe")
+_DPI_BIN = "nfqws2" if IS_LINUX else "winws2.exe"
+_TG_BIN = TG_PROXY_EXE.name
+_USQUE_BIN = USQUE_EXE.name
+_SB_BIN = SINGBOX_EXE.name
+_DENO_BIN = "deno" if IS_LINUX else "deno.exe"
+
+OUR_BINARIES = (_DPI_BIN, _TG_BIN, _USQUE_BIN, _SB_BIN)
+ALL_APP_BINARIES = (*OUR_BINARIES, _DENO_BIN)
 _WINDIVERT_USERS = {
     "winws.exe",
     "winws2.exe",
@@ -55,6 +69,12 @@ _WINDIVERT_USERS = {
     "ciadpi.exe",
     "spoofdpi.exe",
 }
+
+LINUX_SERVICE_NAME = "kalitka.service"
+LINUX_SERVICE_UNIT = Path("/etc/systemd/system/kalitka.service")
+LINUX_GEO_SERVICE_UNIT = Path("/etc/systemd/system/kalitka-geo.service")
+LINUX_GEO_TIMER_NAME = "kalitka-geo.timer"
+LINUX_GEO_TIMER_UNIT = Path("/etc/systemd/system/kalitka-geo.timer")
 
 
 @dataclass
@@ -71,8 +91,11 @@ def _is_our_proc(proc: psutil.Process) -> bool:
         exe = proc.exe()
         if not exe:
             return False
-        app_root = str(APP_DIR.resolve()).lower().rstrip("\\/")
-        return str(Path(exe).resolve()).lower().startswith(app_root + "\\")
+        if IS_WINDOWS:
+            app_root = str(APP_DIR.resolve()).lower().rstrip("\\/")
+            return str(Path(exe).resolve()).lower().startswith(app_root + "\\")
+        app_root = str(APP_DIR.resolve()).rstrip("/")
+        return str(Path(exe).resolve()).startswith(app_root + "/")
     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
         return False
 
@@ -113,6 +136,15 @@ def get_active_tunnel(state: dict | None = None) -> str:
 
 
 def is_adapter_present(adapter_name: str = "kalitka-tun") -> bool:
+    if IS_LINUX:
+        if not shutil.which("ip"):
+            return False
+        try:
+            res = subprocess.run(["ip", "link", "show", "dev", adapter_name], capture_output=True, timeout=4)
+            return res.returncode == 0
+        except Exception:
+            return False
+
     escaped = adapter_name.replace("'", "''")
     try:
         res = subprocess.run(
@@ -130,6 +162,27 @@ def is_adapter_present(adapter_name: str = "kalitka-tun") -> bool:
 
 
 def is_adapter_up(adapter_name: str = "kalitka-tun") -> bool:
+    if IS_LINUX:
+        if not shutil.which("ip"):
+            return False
+        try:
+            res = subprocess.run(
+                ["ip", "-j", "link", "show", "dev", adapter_name],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return False
+            data = json.loads(res.stdout)
+            if isinstance(data, list) and data:
+                flags = [str(f).upper() for f in (data[0].get("flags") or [])]
+                state = str(data[0].get("operstate") or "").upper()
+                return "UP" in flags or state == "UP"
+        except Exception:
+            pass
+        return False
+
     escaped = adapter_name.replace("'", "''")
     try:
         res = subprocess.run(
@@ -144,6 +197,21 @@ def is_adapter_up(adapter_name: str = "kalitka-tun") -> bool:
         return res.stdout.strip().lower() == "up"
     except Exception:
         return False
+
+
+def _configure_linux_tun_dns(adapter_name: str = "kalitka-tun") -> None:
+    """Point systemd-resolved to sing-box TUN so home DHCP routers (192.168.x.x) do not bypass FakeIP."""
+    if not IS_LINUX or not shutil.which("resolvectl"):
+        return
+    if not Path("/run/systemd/resolve").exists():
+        return
+    try:
+        subprocess.run(["resolvectl", "dns", adapter_name, "172.19.0.2"], capture_output=True, timeout=5)
+        subprocess.run(["resolvectl", "domain", adapter_name, "~."], capture_output=True, timeout=5)
+        subprocess.run(["resolvectl", "flush-caches"], capture_output=True, timeout=5)
+        logger.info("Configured systemd-resolved DNS routing via %s (172.19.0.2)", adapter_name)
+    except Exception as exc:
+        logger.debug("resolvectl config warning for %s: %s", adapter_name, exc)
 
 
 def _wait_adapter_gone(adapter_name: str = "kalitka-tun", timeout_sec: float = 8.0) -> bool:
@@ -204,6 +272,8 @@ def _stop_targets(targets: tuple[str, ...]) -> list[str]:
 
 def _release_idle_windivert() -> None:
     """Stop WinDivert driver after stopping our winws2.exe if no other DPI bypass process is running."""
+    if not IS_WINDOWS:
+        return
     time.sleep(0.25)
     for proc in psutil.process_iter(["name"]):
         try:
@@ -244,15 +314,24 @@ def stop_app_processes(targets: tuple[str, ...] = ALL_APP_BINARIES, retries: int
 
 
 def stop_all_combine_processes() -> list[str]:
-    stopped = _stop_targets(("sing-box.exe", "usque.exe", "tg-ws-proxy.exe", "winws2.exe"))
-    if any("sing-box.exe" in s for s in stopped):
+    stopped = _stop_targets((_SB_BIN, _USQUE_BIN, _TG_BIN, _DPI_BIN))
+    if any(_SB_BIN in s for s in stopped):
         _wait_adapter_gone("kalitka-tun", timeout_sec=6.0)
-    if any("winws2.exe" in s for s in stopped):
+    if IS_LINUX:
+        remove_kalitka_nftables()
+    elif any(_DPI_BIN in s for s in stopped):
         _release_idle_windivert()
     return stopped
 
 
 def _flush_dns_cache() -> None:
+    if IS_LINUX:
+        if shutil.which("resolvectl"):
+            try:
+                subprocess.run(["resolvectl", "flush-caches"], capture_output=True, timeout=4)
+            except Exception:
+                pass
+        return
     try:
         subprocess.run(["ipconfig.exe", "/flushdns"], capture_output=True, timeout=6)
     except Exception:
@@ -267,17 +346,17 @@ def get_services_snapshot(modules: list[str] | None = None, state: dict | None =
     service_states: dict[str, bool] = {}
 
     if "youtube" in active_modules:
-        service_states["youtube"] = bool(combine_status.get("winws2.exe"))
+        service_states["youtube"] = bool(combine_status.get(_DPI_BIN))
 
     if "telegram" in active_modules:
-        tg_alive = bool(combine_status.get("tg-ws-proxy.exe"))
+        tg_alive = bool(combine_status.get(_TG_BIN))
         if tg_alive:
             port = int(st.get("tg_port") or 1443)
             tg_alive = check_tg_proxy_alive(port)
         service_states["telegram"] = tg_alive
 
-    u_alive = bool(combine_status.get("usque.exe"))
-    sb_alive = bool(combine_status.get("sing-box.exe"))
+    u_alive = bool(combine_status.get(_USQUE_BIN))
+    sb_alive = bool(combine_status.get(_SB_BIN))
     tun_up = is_adapter_up("kalitka-tun") if sb_alive else False
     active_tunnel = get_active_tunnel(st)
 
@@ -303,19 +382,19 @@ def get_services_snapshot(modules: list[str] | None = None, state: dict | None =
 
 
 def is_youtube_running() -> bool:
-    return bool(get_combine_status().get("winws2.exe"))
+    return bool(get_combine_status().get(_DPI_BIN))
 
 
 def is_telegram_proxy_running() -> bool:
     state = load_state()
     port = int(state.get("tg_port") or 1443)
-    return bool(get_combine_status().get("tg-ws-proxy.exe")) and check_tg_proxy_alive(port)
+    return bool(get_combine_status().get(_TG_BIN)) and check_tg_proxy_alive(port)
 
 
 def is_warp_running() -> tuple[bool, bool, bool]:
     """Return (usque_alive, singbox_alive, kalitka_tun_up)."""
     st = get_combine_status()
-    return bool(st.get("usque.exe")), bool(st.get("sing-box.exe")), is_adapter_up("kalitka-tun")
+    return bool(st.get(_USQUE_BIN)), bool(st.get(_SB_BIN)), is_adapter_up("kalitka-tun")
 
 
 def is_warp_fully_up() -> bool:
@@ -332,59 +411,84 @@ def is_geo_running(state: dict | None = None) -> bool:
 
 
 def stop_youtube_only() -> list[str]:
-    logger.info("Stopping YouTube (winws2.exe)...")
-    stopped = _stop_targets(("winws2.exe",))
-    if stopped:
+    logger.info("Stopping YouTube (%s)...", _DPI_BIN)
+    stopped = _stop_targets((_DPI_BIN,))
+    if IS_LINUX:
+        ok, msg = remove_kalitka_nftables()
+        if ok:
+            stopped.append(msg)
+    elif stopped:
         _release_idle_windivert()
     return stopped
 
 
 def start_youtube_only(bundle: BundlePaths | None = None) -> tuple[bool, str]:
     if is_youtube_running():
-        return True, "YouTube (winws2.exe) уже запущен."
+        return True, f"YouTube ({_DPI_BIN}) уже запущен."
 
     bundle = bundle or discover_bundle_paths()
     if bundle is None:
-        return False, "Движок winws2.exe не найден. Переустановите YouTube или обновите компоненты."
+        return False, f"Движок {_DPI_BIN} не найден. Переустановите YouTube или обновите компоненты."
 
     state = load_state()
     raw_args = build_combined_winws2_raw_args(state, ["youtube"])
     if not raw_args:
         return False, "Стратегия для YouTube ещё не подобрана. Выполните установку/переустановку YouTube."
 
+    if IS_LINUX:
+        nft_ok, nft_msg = apply_kalitka_nftables()
+        if not nft_ok:
+            return False, nft_msg
+
     winws_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     try:
-        subprocess.Popen(
-            [str(bundle.winws2_exe)] + winws_args,
-            cwd=str(bundle.winws2_exe.parent),
-            creationflags=flags,
-            close_fds=True,
-        )
+        if IS_LINUX:
+            subprocess.Popen(
+                [str(bundle.winws2_exe)] + winws_args,
+                cwd=str(bundle.winws2_exe.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        else:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(
+                [str(bundle.winws2_exe)] + winws_args,
+                cwd=str(bundle.winws2_exe.parent),
+                creationflags=flags,
+                close_fds=True,
+            )
     except Exception as exc:
-        logger.exception("Failed to start winws2.exe: %s", exc)
-        return False, f"Не удалось запустить winws2.exe: {exc}"
+        if IS_LINUX:
+            remove_kalitka_nftables()
+        logger.exception("Failed to start %s: %s", _DPI_BIN, exc)
+        return False, f"Не удалось запустить {_DPI_BIN}: {exc}"
 
     time.sleep(0.9)
     if is_youtube_running():
-        return True, "YouTube (winws2.exe) успешно запущен."
+        return True, f"YouTube ({_DPI_BIN}) успешно запущен."
+    if IS_LINUX:
+        remove_kalitka_nftables()
+        return False, f"{_DPI_BIN} не удержался в памяти. Проверьте наличие nfnetlink_queue и права root."
     return False, "winws2.exe не удержался в памяти. Проверьте Smart App Control, Защитник Windows или конкурентов WinDivert."
 
 
 def stop_telegram_only() -> list[str]:
-    logger.info("Stopping Telegram proxy (tg-ws-proxy.exe)...")
-    return _stop_targets(("tg-ws-proxy.exe",))
+    logger.info("Stopping Telegram proxy (%s)...", _TG_BIN)
+    return _stop_targets((_TG_BIN,))
 
 
 def start_telegram_only() -> tuple[bool, str]:
     if not TG_PROXY_EXE.exists():
-        return False, "tg-ws-proxy.exe не найден. Переустановите Telegram или обновите компоненты."
+        return False, f"{_TG_BIN} не найден. Переустановите Telegram или обновите компоненты."
     state = load_state()
     return ensure_tg_proxy_running(state)
 
 
 def _stop_tunnel_processes(clear_fakeip_db: bool = True) -> list[str]:
-    stopped = _stop_targets(("sing-box.exe", "usque.exe"))
+    stopped = _stop_targets((_SB_BIN, _USQUE_BIN))
     if _wait_adapter_gone("kalitka-tun", timeout_sec=8.0):
         logger.debug("kalitka-tun removed cleanly.")
     else:
@@ -396,12 +500,12 @@ def _stop_tunnel_processes(clear_fakeip_db: bool = True) -> list[str]:
         except OSError as exc:
             logger.debug("Could not delete singbox_cache.db: %s", exc)
     _flush_dns_cache()
-    stopped.append("Кэш DNS (включая FakeIP) очищен (ipconfig /flushdns).")
+    stopped.append("Кэш DNS (включая FakeIP) очищен.")
     return stopped
 
 
 def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
-    """Stop sing-box.exe + usque.exe, wait for Wintun removal, and flush FakeIP DNS cache."""
+    """Stop sing-box + usque, wait for TUN removal, and flush FakeIP DNS cache."""
     logger.info("Stopping WARP (sing-box + usque)...")
     return _stop_tunnel_processes(clear_fakeip_db=clear_fakeip_db)
 
@@ -444,43 +548,58 @@ def _wait_local_port(port: int, timeout_sec: float = 5.0, proc: subprocess.Popen
     return False
 
 
+def _spawn_singbox_detached(cfg_path: Path) -> subprocess.Popen:
+    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
+    if IS_LINUX:
+        return subprocess.Popen(
+            sb_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    return subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+
+
 def restart_singbox_only(
         enabled_modules: list[str] | None = None,
         tunnel_mode: str | None = None,
 ) -> tuple[bool, str]:
-    """Restart ONLY sing-box.exe (keeps usque, winws2, tg-ws-proxy and singbox_cache.db intact)."""
+    """Restart ONLY sing-box (keeps usque, winws2/nfqws2, tg-ws-proxy and singbox_cache.db intact)."""
     if not SINGBOX_EXE.exists():
-        return False, "sing-box.exe не найден."
+        return False, f"{_SB_BIN} не найден."
 
     state = load_state()
     modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
     mode = tunnel_mode if tunnel_mode in ("warp", "geo") else (get_active_tunnel(state) or "warp")
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode=mode)
-    _stop_targets(("sing-box.exe",))
+    _stop_targets((_SB_BIN,))
     if is_adapter_present("kalitka-tun"):
         _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
-    logger.info("Reloading sing-box only (mode=%s): %s", mode, sb_cmd)
-    sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+    logger.info("Reloading sing-box only (mode=%s): %s", mode, cfg_path)
+    sb_proc = _spawn_singbox_detached(cfg_path)
 
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
     if up:
+        if IS_LINUX:
+            _configure_linux_tun_dns("kalitka-tun")
         logger.info("sing-box reloaded (%s); kalitka-tun Up in %.2fs", mode, elapsed)
         return True, f"sing-box перезапущен ({elapsed:.1f} с, FakeIP кэш сохранён)."
     if sb_proc.poll() is not None:
-        return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте singbox.log."
+        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте singbox.log."
     return False, "sing-box запущен, но kalitka-tun не стал Up за 25 сек. Проверьте singbox.log."
 
 
 def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
     """Start WARP (usque -> sing-box) in detached background; stops Subscription if running."""
     if not USQUE_EXE.exists():
-        return False, "usque.exe не найден. Переустановите WARP или обновите компоненты."
+        return False, f"{_USQUE_BIN} не найден. Переустановите WARP или обновите компоненты."
     if not SINGBOX_EXE.exists():
-        return False, "sing-box.exe не найден. Переустановите WARP или обновите компоненты."
+        return False, f"{_SB_BIN} не найден. Переустановите WARP или обновите компоненты."
     if not WARP_CONFIG_FILE.exists():
         return False, "Не найден warp_config.json. Сначала выполните настройку WARP."
 
@@ -492,9 +611,9 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     if is_warp_fully_up() and get_active_tunnel(state) == "warp":
         return True, "WARP (usque + sing-box TUN) уже запущен и работает."
 
-    _stop_targets(("sing-box.exe", "usque.exe"))
+    _stop_targets((_SB_BIN, _USQUE_BIN))
     if is_adapter_present("kalitka-tun"):
-        logger.info("Waiting for stale kalitka-tun adapter to be released by Wintun...")
+        logger.info("Waiting for stale kalitka-tun adapter to be released...")
         _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
     _flush_dns_cache()
 
@@ -513,37 +632,46 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
     save_state(state)
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode="warp")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS",
+                                                                  0)) if IS_WINDOWS else 0
 
     usque_cmd = [str(USQUE_EXE)] + build_usque_args(state, socks_port=warp_port)
     logger.info("Starting WARP usque: %s", usque_cmd)
     with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
-        usque_proc = subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags,
-                                      close_fds=True)
+        usque_proc = subprocess.Popen(
+            usque_cmd,
+            stdin=subprocess.DEVNULL if IS_LINUX else None,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+            start_new_session=IS_LINUX,
+            close_fds=True,
+        )
 
     if not _wait_local_port(warp_port, timeout_sec=5.0, proc=usque_proc):
         rc = usque_proc.poll()
-        _stop_targets(("usque.exe",))
+        _stop_targets((_USQUE_BIN,))
         if rc is not None:
-            return False, f"usque.exe завершился сразу (код {rc}) на порту {warp_port}. Проверьте {USQUE_LOG_FILE}."
-        return False, f"usque.exe не открыл локальный SOCKS5 порт {warp_port}. Проверьте {USQUE_LOG_FILE}."
+            return False, f"{_USQUE_BIN} завершился сразу (код {rc}) на порту {warp_port}. Проверьте {USQUE_LOG_FILE}."
+        return False, f"{_USQUE_BIN} не открыл локальный SOCKS5 порт {warp_port}. Проверьте {USQUE_LOG_FILE}."
 
     time.sleep(0.4)
-    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
-    logger.info("Starting WARP sing-box: %s", sb_cmd)
-    sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+    logger.info("Starting WARP sing-box: %s", cfg_path)
+    sb_proc = _spawn_singbox_detached(cfg_path)
 
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
     if up:
+        if IS_LINUX:
+            _configure_linux_tun_dns("kalitka-tun")
         if usque_proc.poll() is not None:
-            return False, f"kalitka-tun поднялся, но usque.exe завершился (код {usque_proc.returncode}). Проверьте {USQUE_LOG_FILE}."
+            return False, f"kalitka-tun поднялся, но {_USQUE_BIN} завершился (код {usque_proc.returncode}). Проверьте {USQUE_LOG_FILE}."
         if is_autostart_installed():
             update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
         logger.info("kalitka-tun came Up in %.2fs (WARP mode, usque port %d)", elapsed, warp_port)
         return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({elapsed:.1f} с, порт {warp_port})."
 
     if sb_proc.poll() is not None:
-        return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
+        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
     return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log."
 
 
@@ -555,7 +683,7 @@ def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, s
 def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
     """Start standalone Subscription (sing-box only, no usque); stops WARP if running."""
     if not SINGBOX_EXE.exists():
-        return False, "sing-box.exe не найден. Переустановите Подписку или обновите компоненты."
+        return False, f"{_SB_BIN} не найден. Переустановите Подписку или обновите компоненты."
     if not GEO_OUTBOUNDS_FILE.exists():
         return False, "Серверы Подписки ещё не отобраны. Выполните установку или «Переустановить»."
 
@@ -567,9 +695,9 @@ def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]
     if is_geo_running(state):
         return True, "Подписка (sing-box kalitka-tun) уже запущена и работает."
 
-    _stop_targets(("sing-box.exe", "usque.exe"))
+    _stop_targets((_SB_BIN, _USQUE_BIN))
     if is_adapter_present("kalitka-tun"):
-        logger.info("Waiting for stale kalitka-tun adapter to be released by Wintun...")
+        logger.info("Waiting for stale kalitka-tun adapter to be released...")
         _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
     _flush_dns_cache()
 
@@ -578,20 +706,20 @@ def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]
     save_state(state)
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode="geo")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
-    logger.info("Starting standalone Subscription sing-box: %s", sb_cmd)
-    sb_proc = subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
+    logger.info("Starting standalone Subscription sing-box: %s", cfg_path)
+    sb_proc = _spawn_singbox_detached(cfg_path)
 
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
     if up:
+        if IS_LINUX:
+            _configure_linux_tun_dns("kalitka-tun")
         if is_autostart_installed():
             update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
         logger.info("kalitka-tun came Up in %.2fs (Subscription mode)", elapsed)
         return True, f"Подписка (sing-box kalitka-tun) успешно запущена ({elapsed:.1f} с)."
 
     if sb_proc.poll() is not None:
-        return False, f"sing-box.exe завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
+        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
     return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log."
 
 
@@ -631,15 +759,42 @@ def _is_task_installed(task_name: str) -> bool:
         return False
 
 
+def _is_systemd_unit_enabled(unit_name: str) -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(["systemctl", "is-enabled", unit_name], capture_output=True, text=True, timeout=5)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def is_autostart_installed() -> bool:
+    if IS_LINUX:
+        return LINUX_SERVICE_UNIT.exists() and _is_systemd_unit_enabled(LINUX_SERVICE_NAME)
     return _is_task_installed(AUTOSTART_TASK_NAME)
 
 
 def is_geo_updater_installed() -> bool:
+    if IS_LINUX:
+        return LINUX_GEO_TIMER_UNIT.exists() and _is_systemd_unit_enabled(LINUX_GEO_TIMER_NAME)
     return _is_task_installed(GEO_TASK_NAME)
 
 
 def remove_combine_autostart() -> str:
+    if IS_LINUX:
+        if not LINUX_SERVICE_UNIT.exists() and not _is_systemd_unit_enabled(LINUX_SERVICE_NAME):
+            return "Автозапуск systemd (kalitka.service) не был установлен."
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "disable", LINUX_SERVICE_NAME], capture_output=True, timeout=10)
+        try:
+            LINUX_SERVICE_UNIT.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10)
+        return "Автозапуск systemd (kalitka.service) отключён и удалён."
+
     if not is_autostart_installed():
         return "Задача автозапуска Kalitka не была установлена."
     res = subprocess.run(
@@ -656,6 +811,20 @@ def remove_combine_autostart() -> str:
 
 
 def remove_geo_updater_task() -> str:
+    if IS_LINUX:
+        if not LINUX_GEO_TIMER_UNIT.exists() and not LINUX_GEO_SERVICE_UNIT.exists():
+            return "Таймер обновления подписки не был установлен."
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "disable", "--now", LINUX_GEO_TIMER_NAME], capture_output=True, timeout=10)
+        for p in (LINUX_GEO_TIMER_UNIT, LINUX_GEO_SERVICE_UNIT):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10)
+        return f"Таймер автообновления '{LINUX_GEO_TIMER_NAME}' удалён."
+
     if not is_geo_updater_installed():
         return "Задача обновления подписки не была установлена."
     res = subprocess.run(
@@ -676,11 +845,48 @@ def _ps_quote(val: str) -> str:
 
 
 def install_geo_updater_task() -> tuple[bool, str]:
-    """Install hidden Task Scheduler entry running every 5 min (hourly refresh + emergency 0-alive reload)."""
+    """Install hidden scheduled refresh every 5 min (hourly refresh + emergency 0-alive reload)."""
     script_path = PROJECT_ROOT / "geo_refresh.py"
     py_exe = Path(sys.executable).resolve()
-    geo_arg_str = subprocess.list2cmdline([str(script_path), "--tick"])
 
+    if IS_LINUX:
+        if not shutil.which("systemctl"):
+            return False, "systemd (systemctl) не найден в системе."
+        service_body = (
+            "[Unit]\n"
+            "Description=Kalitka Subscription Auto-Refresh\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"WorkingDirectory={PROJECT_ROOT}\n"
+            f"ExecStart={shlex.quote(str(py_exe))} {shlex.quote(str(script_path))} --tick\n"
+        )
+        timer_body = (
+            "[Unit]\n"
+            "Description=Run Kalitka Subscription Auto-Refresh every 5 minutes\n\n"
+            "[Timer]\n"
+            "OnBootSec=1min\n"
+            "OnUnitActiveSec=5min\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+        LINUX_GEO_SERVICE_UNIT.parent.mkdir(parents=True, exist_ok=True)
+        LINUX_GEO_SERVICE_UNIT.write_text(service_body, encoding="utf-8")
+        LINUX_GEO_TIMER_UNIT.write_text(timer_body, encoding="utf-8")
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10)
+        res = subprocess.run(
+            ["systemctl", "enable", "--now", LINUX_GEO_TIMER_NAME],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            return False, f"Ошибка включения {LINUX_GEO_TIMER_NAME}: {err}"
+        return True, f"Таймер автообновления подписки '{LINUX_GEO_TIMER_NAME}' установлен (каждые 5 мин, обновление раз в час)."
+
+    geo_arg_str = subprocess.list2cmdline([str(script_path), "--tick"])
     ps_lines = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$pyExe = {_ps_quote(str(py_exe))}',
@@ -742,8 +948,93 @@ def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> l
     return combined
 
 
+def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
+    active = [m for m in enabled_modules if m != "discord"]
+    tunnel = get_active_tunnel(state)
+    py_exe = str(Path(sys.executable).resolve())
+
+    lines: list[str] = [
+        "#!/usr/bin/env bash",
+        "set -u",
+        f"mkdir -p {shlex.quote(str(LOGS_DIR))}",
+        f"{shlex.quote(py_exe)} -c 'import sys; sys.path.insert(0, {shlex.quote(str(PROJECT_ROOT))}); from core.orchestrator import stop_all_combine_processes; stop_all_combine_processes()' >/dev/null 2>&1 || true",
+    ]
+
+    if "youtube" in active and bundle is not None:
+        raw_args = build_combined_winws2_raw_args(state, active)
+        if raw_args:
+            nft_script = render_kalitka_nft_script()
+            dpi_args = build_winws2_args(bundle, RUNTIME_DOMAINS_YOUTUBE, raw_args=raw_args)
+            dpi_cmd = " ".join(shlex.quote(tok) for tok in [str(bundle.winws2_exe), *dpi_args])
+            lines.extend([
+                "nft delete table inet kalitka >/dev/null 2>&1 || true",
+                "nft -f - <<'KALITKA_NFT'",
+                nft_script.rstrip("\n"),
+                "KALITKA_NFT",
+                f"cd {shlex.quote(str(bundle.winws2_exe.parent))}",
+                f"nohup {dpi_cmd} </dev/null >/dev/null 2>&1 &",
+                "sleep 0.9",
+            ])
+
+    if "telegram" in active and TG_PROXY_EXE.exists():
+        tg_args = build_tg_proxy_args(state, with_log_file=True)
+        tg_cmd = " ".join(shlex.quote(tok) for tok in [str(TG_PROXY_EXE), *tg_args])
+        lines.append(f"nohup {tg_cmd} </dev/null >/dev/null 2>&1 &")
+
+    if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+        usque_args = build_usque_args(state)
+        usque_cmd = " ".join(shlex.quote(tok) for tok in [str(USQUE_EXE), *usque_args])
+        warp_port = int(state.get("warp_socks_port") or 1080)
+        lines.extend([
+            f"nohup {usque_cmd} </dev/null >{shlex.quote(str(USQUE_LOG_FILE))} 2>&1 &",
+            f"for _i in $(seq 1 20); do {shlex.quote(py_exe)} -c 'import socket,sys; s=socket.create_connection((\"127.0.0.1\", {warp_port}), 0.3); s.close()' >/dev/null 2>&1 && break; sleep 0.25; done",
+            "sleep 0.4",
+        ])
+        if SINGBOX_EXE.exists():
+            write_singbox_config(state, active, tunnel_mode="warp")
+            sb_cmd = " ".join(shlex.quote(tok) for tok in [str(SINGBOX_EXE), "run", "-c", str(SINGBOX_CONFIG_FILE)])
+            lines.extend([
+                f"nohup {sb_cmd} </dev/null >/dev/null 2>&1 &",
+                "for _i in $(seq 1 40); do ip link show dev kalitka-tun >/dev/null 2>&1 && break; sleep 0.5; done",
+                "if command -v resolvectl >/dev/null 2>&1 && [ -d /run/systemd/resolve ]; then",
+                '    resolvectl dns kalitka-tun 172.19.0.2 >/dev/null 2>&1 || true',
+                '    resolvectl domain kalitka-tun "~." >/dev/null 2>&1 || true',
+                "    resolvectl flush-caches >/dev/null 2>&1 || true",
+                "fi",
+            ])
+    elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
+        write_singbox_config(state, active, tunnel_mode="geo")
+        sb_cmd = " ".join(shlex.quote(tok) for tok in [str(SINGBOX_EXE), "run", "-c", str(SINGBOX_CONFIG_FILE)])
+        lines.extend([
+            f"nohup {sb_cmd} </dev/null >/dev/null 2>&1 &",
+            "for _i in $(seq 1 40); do ip link show dev kalitka-tun >/dev/null 2>&1 && break; sleep 0.5; done",
+            "if command -v resolvectl >/dev/null 2>&1 && [ -d /run/systemd/resolve ]; then",
+            '    resolvectl dns kalitka-tun 172.19.0.2 >/dev/null 2>&1 || true',
+            '    resolvectl domain kalitka-tun "~." >/dev/null 2>&1 || true',
+            "    resolvectl flush-caches >/dev/null 2>&1 || true",
+            "fi",
+        ])
+
+    LINUX_BG_RUNNER_SH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(LINUX_BG_RUNNER_SH, 0o755)
+
+    stop_lines = [
+        "#!/usr/bin/env bash",
+        "set -u",
+        f"{shlex.quote(py_exe)} -c 'import sys; sys.path.insert(0, {shlex.quote(str(PROJECT_ROOT))}); from core.orchestrator import stop_all_combine_processes; stop_all_combine_processes()' >/dev/null 2>&1 || true",
+        "nft delete table inet kalitka >/dev/null 2>&1 || true",
+        "if command -v resolvectl >/dev/null 2>&1; then resolvectl flush-caches >/dev/null 2>&1 || true; fi",
+    ]
+    LINUX_BG_STOP_SH.write_text("\n".join(stop_lines) + "\n", encoding="utf-8")
+    os.chmod(LINUX_BG_STOP_SH, 0o755)
+
+
 def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
-    """Generate UTF-8 BOM bg-runner.ps1 and ASCII launch-hidden.vbs with exact ordered startup."""
+    """Generate platform startup scripts (bg-runner.sh on Linux or bg-runner.ps1 + launch-hidden.vbs on Windows)."""
+    if IS_LINUX:
+        _write_linux_autostart_scripts(bundle, state, enabled_modules)
+        return
+
     active = [m for m in enabled_modules if m != "discord"]
     tunnel = get_active_tunnel(state)
     lines: list[str] = [
@@ -817,7 +1108,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
 
 
 def update_autostart_scripts_if_installed(bundle: BundlePaths | None, enabled_modules: list[str]) -> bool:
-    """Regenerate autostart scripts in place when Task Scheduler entry is already installed."""
+    """Regenerate autostart scripts in place when autostart entry is already installed."""
     if not is_autostart_installed():
         return False
     active = [m for m in enabled_modules if m != "discord"]
@@ -830,13 +1121,54 @@ def update_autostart_scripts_if_installed(bundle: BundlePaths | None, enabled_mo
 
 
 def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[str]) -> tuple[bool, str]:
-    """Create a single elevated Task Scheduler entry running ordered hidden startup after logon."""
+    """Install autostart (Task Scheduler on Windows, systemd kalitka.service on Linux) and start."""
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
     tunnel = get_active_tunnel(state)
     if tunnel in ("warp", "geo"):
         write_singbox_config(state, active, tunnel_mode=tunnel)
     _write_autostart_scripts(bundle, state, active)
+
+    if IS_LINUX:
+        if not shutil.which("systemctl"):
+            return False, "systemd (systemctl) не найден в системе."
+        unit_body = (
+            "[Unit]\n"
+            "Description=Kalitka DPI Bypass & Routing\n"
+            "After=network-online.target systemd-resolved.service\n"
+            "Wants=network-online.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "RemainAfterExit=yes\n"
+            "KillMode=none\n"
+            f"ExecStart=/bin/bash {shlex.quote(str(LINUX_BG_RUNNER_SH))}\n"
+            f"ExecStop=/bin/bash {shlex.quote(str(LINUX_BG_STOP_SH))}\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
+        LINUX_SERVICE_UNIT.parent.mkdir(parents=True, exist_ok=True)
+        LINUX_SERVICE_UNIT.write_text(unit_body, encoding="utf-8")
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10)
+        en = subprocess.run(["systemctl", "enable", LINUX_SERVICE_NAME], capture_output=True, text=True, timeout=10)
+        if en.returncode != 0:
+            err = (en.stderr or en.stdout).strip()
+            return False, f"Ошибка регистрации автозапуска {LINUX_SERVICE_NAME}: {err}"
+
+        if "geo" in active:
+            install_geo_updater_task()
+        elif is_geo_updater_installed():
+            remove_geo_updater_task()
+
+        stop_all_combine_processes()
+        st_res = subprocess.run(["systemctl", "restart", LINUX_SERVICE_NAME], capture_output=True, text=True,
+                                timeout=45)
+        if st_res.returncode != 0:
+            err = (st_res.stderr or st_res.stdout).strip()
+            return False, f"Автозапуск включён, но старт {LINUX_SERVICE_NAME} вернул ошибку: {err}"
+        if tunnel in ("warp", "geo"):
+            _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+            _configure_linux_tun_dns("kalitka-tun")
+        return True, f"Автозапуск systemd '{LINUX_SERVICE_NAME}' установлен и запущен!"
 
     ps_register = (
         "$ErrorActionPreference = 'Stop';"
@@ -903,11 +1235,17 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
 
     if is_autostart_installed():
         _write_autostart_scripts(bundle, state, active)
-        subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-        if tunnel in ("warp", "geo"):
-            _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+        if IS_LINUX:
+            subprocess.run(["systemctl", "restart", LINUX_SERVICE_NAME], capture_output=True, timeout=45)
+            if tunnel in ("warp", "geo"):
+                _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+                _configure_linux_tun_dns("kalitka-tun")
         else:
-            time.sleep(2.5)
+            subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
+            if tunnel in ("warp", "geo"):
+                _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
+            else:
+                time.sleep(2.5)
     else:
         start_combine_detached(bundle, active)
 
@@ -924,7 +1262,7 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
     state = load_state()
     tunnel = get_active_tunnel(state)
     procs: list[subprocess.Popen] = []
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 
     if "youtube" in active and bundle is not None:
         raw_args = build_combined_winws2_raw_args(state, active)
@@ -938,24 +1276,38 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
     if "telegram" in active and TG_PROXY_EXE.exists():
         tg_cmd = [str(TG_PROXY_EXE)] + build_tg_proxy_args(state, with_log_file=True)
         logger.info("Starting tg-ws-proxy: %s", tg_cmd)
-        procs.append(subprocess.Popen(tg_cmd, creationflags=creationflags))
+        procs.append(subprocess.Popen(tg_cmd, creationflags=creationflags, start_new_session=IS_LINUX))
 
     if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
         logger.info("Starting usque: %s", usque_cmd)
         with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
-            usque_proc = subprocess.Popen(usque_cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=creationflags)
+            usque_proc = subprocess.Popen(
+                usque_cmd,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                creationflags=creationflags,
+                start_new_session=IS_LINUX,
+            )
         procs.append(usque_proc)
         if _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0, proc=usque_proc):
             if SINGBOX_EXE.exists():
                 cfg_path = write_singbox_config(state, active, tunnel_mode="warp")
                 sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
                 logger.info("Starting WARP sing-box: %s", sb_cmd)
-                procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))
+                procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags, start_new_session=IS_LINUX))
+                if IS_LINUX:
+                    up, _ = _wait_adapter_up("kalitka-tun", timeout_sec=15.0)
+                    if up:
+                        _configure_linux_tun_dns("kalitka-tun")
     elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
         cfg_path = write_singbox_config(state, active, tunnel_mode="geo")
         sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
         logger.info("Starting Subscription sing-box: %s", sb_cmd)
-        procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags))
+        procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags, start_new_session=IS_LINUX))
+        if IS_LINUX:
+            up, _ = _wait_adapter_up("kalitka-tun", timeout_sec=15.0)
+            if up:
+                _configure_linux_tun_dns("kalitka-tun")
 
     return procs

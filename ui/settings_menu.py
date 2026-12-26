@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -33,11 +32,17 @@ from core.orchestrator import (
     stop_youtube_only,
     update_autostart_scripts_if_installed,
 )
+from core.platform_utils import IS_LINUX, IS_WINDOWS, edit_text_file
 from core.security_check import add_defender_exclusion, get_security_status, open_smart_app_control_settings
 from core.service import complete_uninstall
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
-from core.updater import BundlePaths, discover_bundle_paths, download_geo_rulesets, download_ru_rulesets, \
-    download_selected_rulesets
+from core.updater import (
+    BundlePaths,
+    discover_bundle_paths,
+    download_geo_rulesets,
+    download_ru_rulesets,
+    download_selected_rulesets,
+)
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.warp import ensure_warp_registered, pick_best_warp_profile, switch_warp_sni_from_top
 from ui.geo_ui import offer_reload_singbox, print_saved_geo_nodes, run_geo_setup_flow, switch_geo_mode_flow
@@ -72,8 +77,9 @@ def _after_youtube_strategy_saved(bundle: BundlePaths | None) -> None:
         if update_autostart_scripts_if_installed(bundle, cur_mods):
             console.print("[cyan]Скрипты автозапуска обновлены с новой стратегией YouTube.[/cyan]")
 
+    dpi_name = "nfqws2" if IS_LINUX else "winws2.exe"
     if is_youtube_running() or is_autostart_installed():
-        if confirm_menu("Перезапустить YouTube (winws2.exe) с новой стратегией прямо сейчас?", default=True,
+        if confirm_menu(f"Перезапустить YouTube ({dpi_name}) с новой стратегией прямо сейчас?", default=True,
                         console=console):
             stop_youtube_only()
             ok, msg = start_youtube_only(bundle)
@@ -81,19 +87,16 @@ def _after_youtube_strategy_saved(bundle: BundlePaths | None) -> None:
 
 
 def _edit_domain_file(file_path: Path, service_kind: str) -> None:
-    try:
-        subprocess.Popen(["notepad.exe", str(file_path)])
-        pause_enter(console, f"Отредактируйте {file_path.name} в Блокноте, сохраните и нажмите Enter...")
-    except Exception as exc:
-        console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")
+    if not edit_text_file(file_path, console):
         return
 
     fresh_state = load_state()
     fresh_mods = get_active_modules(fresh_state)
+    dpi_name = "nfqws2" if IS_LINUX else "winws2.exe"
 
     if service_kind == "youtube":
         if is_youtube_running() and confirm_menu(
-                "Перезапустить YouTube (winws2.exe), чтобы применить обновлённый список доменов?",
+                f"Перезапустить YouTube ({dpi_name}), чтобы применить обновлённый список доменов?",
                 default=True,
                 console=console,
         ):
@@ -154,7 +157,7 @@ def _run_manual_settings_menu() -> None:
 
 
 def _run_autostart_menu() -> None:
-    """Toggle autostart: install/update or remove Task Scheduler entry."""
+    """Toggle autostart: install/update or remove Task Scheduler / systemd entry."""
     while True:
         state = load_state()
         modules = get_active_modules(state)
@@ -162,15 +165,15 @@ def _run_autostart_menu() -> None:
         choice = select_menu(
             title="Автозапуск Kalitka:",
             options=[
-                ("install", "Обновить задачу автозапуска" if installed else "Установить и включить автозапуск"),
-                *([("remove", "Выключить (удалить задачу автозапуска)")] if installed else []),
+                ("install", "Обновить службу автозапуска" if installed else "Установить и включить автозапуск"),
+                *([("remove", "Выключить (удалить автозапуск)")] if installed else []),
                 ("back", "Назад в Настройки"),
             ],
             default_index=0,
             console=console,
             subtitle=(
                 f"Статус: {'[green]ВКЛЮЧЁН[/green]' if installed else '[dim]ВЫКЛЮЧЕН[/dim]'}\n"
-                "Запускает активные сервисы в скрытом режиме после входа в Windows."
+                "Запускает активные сервисы в фоне после старта системы."
             ),
             allow_esc=True,
             esc_value="back",
@@ -219,21 +222,22 @@ def _run_other_settings_menu() -> None:
             ("geo_refresh", "Подписка: обновить список серверов (без смены URL)"),
             ("geo_top", f"Подписка: показать текущий топ-{ok_cnt} серверов"),
             ("geo_task", f"Подписка: автообновление каждый час — {'Выключить' if task_on else 'Включить'}"),
-            ("dns_fix", "Система: проверить / исправить DNS (DoH или сброс адаптера)"),
-            ("sac", "Система: открыть настройки Smart App Control (Безопасность Windows)"),
-            ("excl", f"Система: добавить {APP_DIR} в исключения Защитника Windows"),
-            ("back", "Назад в Настройки"),
+            ("dns_fix", "Система: проверить / исправить DNS (DoH/DoT или сброс адаптера)"),
         ])
+        if IS_WINDOWS:
+            options.extend([
+                ("sac", "Система: открыть настройки Smart App Control (Безопасность Windows)"),
+                ("excl", f"Система: добавить {APP_DIR} в исключения Защитника Windows"),
+            ])
+        options.append(("back", "Назад в Настройки"))
 
+        env_label = f"Smart App Control: [{sac_color}]{sec.sac_label}[/{sac_color}]" if IS_WINDOWS else f"Среда: [cyan]{sec.sac_label}[/cyan]"
         ch = select_menu(
             title="Другое (тонкие и дополнительные функции):",
             options=options,
             default_index=0,
             console=console,
-            subtitle=(
-                f"Smart App Control: [{sac_color}]{sec.sac_label}[/{sac_color}] | "
-                f"Подписка: {ok_cnt}/{tot_cnt} ({last_str})"
-            ),
+            subtitle=f"{env_label} | Подписка: {ok_cnt}/{tot_cnt} ({last_str})",
             allow_esc=True,
             esc_value="back",
             box_title="ДРУГОЕ",
@@ -428,7 +432,8 @@ def run_settings_menu() -> str:
             _run_other_settings_menu()
 
         elif ch == "uninstall":
-            if confirm_menu("Точно полностью удалить Kalitka, автозапуск, WinDivert, ярлыки и все файлы?",
+            extra_target = "WinDivert" if IS_WINDOWS else "nftables/systemd"
+            if confirm_menu(f"Точно полностью удалить Kalitka, автозапуск, {extra_target}, ярлыки и все файлы?",
                             default=False, console=console):
                 ok, lines = complete_uninstall()
                 for ln in lines:

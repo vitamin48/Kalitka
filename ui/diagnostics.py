@@ -21,6 +21,7 @@ from core.orchestrator import (
     is_warp_running,
     is_youtube_running,
 )
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.process_guard import get_active_foreign_tun_adapters
 from core.report_builder import build_diagnostic_report, is_telegram_running
 from core.security_check import get_security_status
@@ -107,7 +108,7 @@ def handle_create_diagnostic_report() -> None:
         return
 
     console.print(Panel(
-        "Из архива автоматически удалены: имя пользователя Windows, имя ПК, локальные/внешние IP, "
+        "Из архива автоматически удалены: имя пользователя, имя ПК, локальные/внешние IP, "
         "URL подписки и ключи прокси-узлов.\n"
         "Файл [bold]warp_config.json[/bold] (приватный ключ) в архив НЕ включён.\n\n"
         f"Отправьте файл в личку канала: [bold yellow]{CHANNEL_DIRECT_URL}[/bold yellow]\n"
@@ -126,7 +127,7 @@ def handle_create_diagnostic_report() -> None:
             open_channel(direct=True)
     else:
         console.print(
-            f"[dim]Запустите Telegram и перетащите файл {zip_path.name} с Рабочего стола в {CHANNEL_DIRECT_URL}[/dim]")
+            f"[dim]Запустите Telegram и перетащите файл {zip_path} в {CHANNEL_DIRECT_URL}[/dim]")
         if confirm_menu(
                 f"Открыть ссылку для отправки ({CHANNEL_DIRECT_URL}) сейчас?",
                 default=False,
@@ -179,7 +180,7 @@ def _run_readonly_diagnostics() -> None:
     ]
     console.print("  Сервисы                   : " + " | ".join(status_summary))
     console.print(
-        f"  Автозапуск (Планировщик)  : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
+        f"  Автозапуск                : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
     if "geo" in modules:
         console.print(
             f"  Автообновление Подписки   : {'[green]УСТАНОВЛЕНО[/green]' if is_geo_updater_installed() else '[dim]НЕТ[/dim]'}")
@@ -188,12 +189,16 @@ def _run_readonly_diagnostics() -> None:
             f"[green]РАБОТАЕТ (PID {pids})[/green]" if pids else "[dim]остановлен[/dim]"))
 
     sec = get_security_status()
-    sac_color = "red" if sec.sac_blocking else ("green" if sec.sac_state == 0 else "yellow")
-    console.print(f"  Smart App Control         : [{sac_color}]{sec.sac_label}[/{sac_color}]")
+    if IS_WINDOWS:
+        sac_color = "red" if sec.sac_blocking else ("green" if sec.sac_state == 0 else "yellow")
+        console.print(f"  Smart App Control         : [{sac_color}]{sec.sac_label}[/{sac_color}]")
+    else:
+        env_color = "yellow" if sec.linux_issues else "green"
+        console.print(f"  Среда Linux               : [{env_color}]{sec.sac_label}[/{env_color}]")
 
     foreign_tuns = get_active_foreign_tun_adapters()
     if foreign_tuns:
-        console.print(f"  [yellow]Активный сторонний VPN TUN: {', '.join(n for n, _ in foreign_tuns)}[/yellow]")
+        console.print(f"  [yellow]Сторонний VPN/LAN TUN     : {', '.join(n for n, _ in foreign_tuns)}[/yellow]")
 
     any_failed = False
 
@@ -211,9 +216,10 @@ def _run_readonly_diagnostics() -> None:
         console.print(f"  [red][FAIL][/red] Системный DNS не отвечает: {diag.error}")
         any_failed = True
 
+    dpi_name = "nfqws2" if IS_LINUX else "winws2.exe"
     if "youtube" in modules and diag.ok:
         if not is_youtube_running():
-            console.print("\n  [yellow][STOP][/yellow] YouTube (winws2.exe) сейчас остановлен — тест пропущен.")
+            console.print(f"\n  [yellow][STOP][/yellow] YouTube ({dpi_name}) сейчас остановлен — тест пропущен.")
             any_failed = True
         else:
             console.print("\n[cyan]Проверка YouTube...[/cyan]")

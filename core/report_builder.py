@@ -5,6 +5,8 @@ import logging
 import os
 import platform
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import zipfile
@@ -28,6 +30,7 @@ from config.settings import (
 )
 from core.dns_helper import diagnose_youtube_dns
 from core.orchestrator import get_combine_status, is_adapter_up, is_autostart_installed, is_geo_updater_installed
+from core.platform_utils import IS_LINUX, IS_WINDOWS, get_real_user, has_linux_gui, open_url_in_user_session
 from core.process_guard import check_competitors, get_active_foreign_tun_adapters
 from core.security_check import get_security_status
 from core.shortcut import get_desktop_dir, has_all_shortcuts
@@ -35,7 +38,17 @@ from core.shortcut import get_desktop_dir, has_all_shortcuts
 logger = logging.getLogger(__name__)
 
 MAX_TOTAL_RAW_BYTES = 20 * 1024 * 1024  # 20 MB uncompressed cap
-TG_CLIENT_PROCESS_NAMES = {"telegram.exe", "ayugram.exe", "unigram.exe"}
+TG_CLIENT_PROCESS_NAMES = {
+    "telegram.exe",
+    "ayugram.exe",
+    "unigram.exe",
+    "telegram",
+    "telegram-desktop",
+    "ayugram-desktop",
+    "ayugram",
+    "unigram",
+    "kotatogram-desktop",
+}
 
 _ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})")
 _SINGBOX_TS_RE = re.compile(r"^([+-]\d{2})(\d{2})\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
@@ -65,6 +78,8 @@ _GENERIC_USER_WORDS = {
     "none",
     "null",
     "windows",
+    "linux",
+    "ubuntu",
     "system",
     "local",
     "default",
@@ -109,7 +124,7 @@ def _redact_172_private(match: re.Match[str]) -> str:
 
 
 def sanitize_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Redact Windows username, computer name, external/LAN IPs, proxy URIs, and secrets."""
+    """Redact OS username, computer name, external/LAN IPs, proxy URIs, and secrets."""
     out = text
 
     for secret in extra_secrets:
@@ -123,21 +138,30 @@ def sanitize_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
         out,
     )
 
-    # Redact Windows user directory name in standard and Cygwin paths
+    # Redact Windows & Linux home directory names
     out = re.sub(r"(?i)([a-z]:[\\/]+Users[\\/]+)([^\\/:\r\n\"'<>|]+)", r"\1<USER>", out)
     out = re.sub(r"(?i)(/cygdrive/[a-z]/Users/)([^/\r\n\"'<>|]+)", r"\1<USER>", out)
+    out = re.sub(r"(/home/)([^/\r\n\"'<>|:]+)", r"\1<USER>", out)
 
-    # Redact explicit env username if present inside path/user fields
-    env_user = (os.environ.get("USERNAME") or "").strip()
-    if len(env_user) >= 3:
-        out = re.sub(rf"(?i)(Users[\\/]+){re.escape(env_user)}", r"\1<USER>", out)
-        if len(env_user) >= 4 and env_user.lower() not in _GENERIC_USER_WORDS:
-            out = re.sub(rf"(?i)(?<!\w){re.escape(env_user)}(?!\w)", "<USER>", out)
+    # Redact explicit env / sudo username if present
+    for candidate_user in {
+        (os.environ.get("USERNAME") or "").strip(),
+        (os.environ.get("SUDO_USER") or "").strip(),
+        get_real_user(),
+    }:
+        if len(candidate_user) >= 3:
+            out = re.sub(rf"(?i)(Users[\\/]+){re.escape(candidate_user)}", r"\1<USER>", out)
+            out = re.sub(rf"(/home/){re.escape(candidate_user)}", r"\1<USER>", out)
+            if len(candidate_user) >= 4 and candidate_user.lower() not in _GENERIC_USER_WORDS:
+                out = re.sub(rf"(?i)(?<!\w){re.escape(candidate_user)}(?!\w)", "<USER>", out)
 
-    # Redact computer name if distinctive enough
-    env_pc = (os.environ.get("COMPUTERNAME") or "").strip()
-    if len(env_pc) >= 4 and env_pc.lower() not in _GENERIC_USER_WORDS:
-        out = re.sub(rf"(?i)(?<!\w){re.escape(env_pc)}(?!\w)", "<HOST>", out)
+    # Redact computer/host name if distinctive enough
+    for candidate_host in {
+        (os.environ.get("COMPUTERNAME") or "").strip(),
+        (socket.gethostname() or "").strip(),
+    }:
+        if len(candidate_host) >= 4 and candidate_host.lower() not in _GENERIC_USER_WORDS:
+            out = re.sub(rf"(?i)(?<!\w){re.escape(candidate_host)}(?!\w)", "<HOST>", out)
 
     # Redact public IP inside googlevideo / signed query parameters
     out = re.sub(r"([?&]ip=)(?:\d{1,3}\.){3}\d{1,3}", r"\1<PUBLIC_IP>", out)
@@ -200,8 +224,10 @@ def _sanitize_singbox_config_json(raw_text: str) -> str:
                     tr["host"] = "<REDACTED>"
                 if tr.get("path"):
                     tr["path"] = "<REDACTED>"
-                if isinstance(tr.get("headers"), dict) and tr["headers"].get("Host"):
-                    tr["headers"]["Host"] = "<REDACTED>"
+                if isinstance(tr.get("headers"), dict):
+                    for hk in list(tr["headers"].keys()):
+                        if hk.lower() == "host":
+                            tr["headers"][hk] = "<REDACTED>"
 
     return json.dumps(data, ensure_ascii=False, indent=2)
 
@@ -254,7 +280,6 @@ def _read_tail_bytes(path: Path, max_bytes: int) -> bytes:
     with path.open("rb") as f:
         f.seek(max(0, size - max_bytes))
         chunk = f.read(max_bytes)
-    # Trim first potentially broken UTF-8/line fragment
     nl = chunk.find(b"\n")
     header = f"--- [TRUNCATED: kept last {len(chunk)} of {size} bytes] ---\n".encode("utf-8")
     return header + (chunk[nl + 1:] if nl != -1 else chunk)
@@ -330,6 +355,26 @@ def _allocate_size_budgets(sizes: dict[str, int], total_budget: int) -> dict[str
 
 
 def _get_net_adapters_summary() -> str:
+    if IS_LINUX:
+        parts: list[str] = []
+        for label, cmd in (
+                ("ip -br addr", ["ip", "-br", "addr"]),
+                ("ip route", ["ip", "route"]),
+                ("nftables inet kalitka", ["nft", "list", "table", "inet", "kalitka"]),
+                ("resolvectl status", ["resolvectl", "status"]),
+                ("systemctl status", ["systemctl", "status", "kalitka.service", "kalitka-geo.timer", "--no-pager"]),
+        ):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                out = (res.stdout or res.stderr).strip()
+                if out:
+                    parts.append(f"### {label}\n{out[:3000]}")
+            except Exception:
+                pass
+        return "\n\n".join(parts) if parts else "<unavailable>"
+
     try:
         res = subprocess.run(
             [
@@ -351,9 +396,10 @@ def _get_net_adapters_summary() -> str:
 
 def _build_summary_text(state: dict, window_label: str) -> str:
     sec = get_security_status()
-    comp = check_competitors(own_winws2_running=bool(get_combine_status().get("winws2.exe")), check_tuns=True)
-    diag = diagnose_youtube_dns("www.youtube.com")
+    dpi_key = "nfqws2" if IS_LINUX else "winws2.exe"
     combine_status = get_combine_status()
+    comp = check_competitors(own_winws2_running=bool(combine_status.get(dpi_key)), check_tuns=True)
+    diag = diagnose_youtube_dns("www.youtube.com")
     foreign_tuns = get_active_foreign_tun_adapters()
 
     lines = [
@@ -363,13 +409,23 @@ def _build_summary_text(state: dict, window_label: str) -> str:
         f"OS                : {platform.system()} {platform.release()} ({platform.version()})",
         f"Python            : {sys.version.split()[0]}",
         f"Enabled modules   : {state.get('enabled_modules')}",
-        f"Autostart task    : {is_autostart_installed()}",
-        f"Geo updater task  : {is_geo_updater_installed()}",
-        f"Geo nodes (ok/tot): {state.get('geo_last_ok_count')} / {state.get('geo_last_total_count')}",
+        f"Active tunnel     : {state.get('active_tunnel')}",
+        f"Autostart         : {is_autostart_installed()}",
+        f"Geo updater       : {is_geo_updater_installed()}",
+        f"Sub mode / AI chk : {state.get('geo_mode')} / {state.get('geo_last_checked_ai')}",
+        f"Sub nodes (ok/tot): {state.get('geo_last_ok_count')} / {state.get('geo_last_total_count')}",
         f"Shortcuts (all)   : {has_all_shortcuts()}",
         f"WARP config exists: {WARP_CONFIG_FILE.exists()} (NOT included in zip)",
-        f"Smart App Control : {sec.sac_label}",
-        f"Defender          : enabled={sec.defender_enabled}, realtime={sec.defender_realtime}, excluded={sec.app_dir_excluded}",
+    ]
+    if IS_WINDOWS:
+        lines.extend([
+            f"Smart App Control : {sec.sac_label}",
+            f"Defender          : enabled={sec.defender_enabled}, realtime={sec.defender_realtime}, excluded={sec.app_dir_excluded}",
+        ])
+    else:
+        lines.append(f"Linux env         : {sec.sac_label}, issues={sec.linux_issues}")
+
+    lines.extend([
         f"kalitka-tun Up    : {is_adapter_up('kalitka-tun')}",
         f"Foreign TUNs      : {foreign_tuns}",
         f"Telegram running  : {is_telegram_running()}",
@@ -381,16 +437,15 @@ def _build_summary_text(state: dict, window_label: str) -> str:
         f"WARP geosites     : {state.get('warp_geosites')}",
         f"DNS www.youtube.com: ok={diag.ok}, spoofed={diag.is_spoofed}, blocked={diag.dns_blocked}, system={diag.system_ips}, doh={diag.doh_ips}, err={diag.error}",
         "",
-        "Network Adapters:",
+        "Network Summary:",
         _get_net_adapters_summary(),
-    ]
+    ])
     return "\n".join(lines) + "\n"
 
 
 def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | None, str]:
     """
-    Create a sanitized ZIP diagnostic report on Desktop (<= 20 MB uncompressed before zipping).
-    If hours is provided (> 0), only log entries from the last `hours` hours are included.
+    Create a sanitized ZIP diagnostic report on Desktop (or home dir on headless Linux) <= 20 MB raw.
     Never includes warp_config.json private key, geo subscription URL, or proxy node credentials.
     """
     use_window = hours is not None and hours > 0
@@ -414,7 +469,6 @@ def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | No
         if s:
             extra_secrets.append(s)
 
-    # Prepare sanitized small metadata files first
     sanitized_state = dict(state)
     for key in ("tg_secret", "geo_clash_api_secret", "geo_sub_url"):
         if sanitized_state.get(key):
@@ -451,7 +505,10 @@ def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | No
         budgets = _allocate_size_budgets(sizes, remaining_budget)
 
     desktop = get_desktop_dir()
+    if IS_LINUX and not desktop.is_dir():
+        desktop = desktop.parent
     desktop.mkdir(parents=True, exist_ok=True)
+
     stamp = now_local.strftime("%Y%m%d-%H%M")
     suffix = f"-{hours:g}h" if (use_window and hours is not None) else ""
     zip_path = desktop / f"kalitka-report{suffix}-{stamp}.zip"
@@ -476,6 +533,11 @@ def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | No
                 zf.writestr(arc_name, cleaned)
                 total_raw_written += len(raw_chunk)
 
+        if IS_LINUX:
+            from core.platform_utils import chown_to_real_user
+
+            chown_to_real_user(zip_path)
+
         zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
         raw_mb = total_raw_written / (1024 * 1024)
         logger.info(
@@ -483,11 +545,13 @@ def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | No
             window_label, zip_path, raw_mb, zip_size_mb,
         )
 
-        try:
-            # Pass raw command string so list2cmdline does not escape quotes around paths with spaces
-            subprocess.Popen(f'explorer.exe /select,"{zip_path}"')
-        except Exception:
-            pass
+        if IS_WINDOWS:
+            try:
+                subprocess.Popen(f'explorer.exe /select,"{zip_path}"')
+            except Exception:
+                pass
+        elif IS_LINUX and has_linux_gui():
+            open_url_in_user_session(str(desktop))
 
         return True, zip_path, f"Отчёт создан [{window_label}] ({raw_mb:.2f} МБ логов → {zip_size_mb:.2f} МБ .zip): {zip_path}"
     except Exception as exc:

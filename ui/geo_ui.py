@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +21,7 @@ from core.orchestrator import (
     restart_singbox_only,
     update_autostart_scripts_if_installed,
 )
+from core.platform_utils import edit_text_file
 from core.ui_widgets import confirm_menu, pause_enter, select_menu
 from core.updater import (
     GEO_RULESETS,
@@ -73,9 +73,7 @@ def select_geo_mode_menu(current: str | None = None, allow_cancel: bool = True) 
         default_index=default_idx,
         console=console,
         subtitle=(
-            "А: через VPN идёт весь трафик (кроме локальной сети), быстрый отбор серверов.\n"
-            "Б: сайты РФ напрямую, замедления и геоблок через VPN.\n"
-            "В: через VPN идут только сервисы с геоблоком (AI/Gemini и др.), остальное напрямую."
+            "+"
         ),
         allow_esc=allow_cancel,
         esc_value="cancel" if allow_cancel else None,
@@ -239,7 +237,7 @@ def _geo_rulesets_status_text() -> str:
 def offer_reload_singbox(modules: list[str], tunnel_mode: str | None = None) -> None:
     _, sb_alive, _ = is_warp_running()
     if sb_alive and confirm_menu(
-            "Перезапустить sing-box.exe для применения новых серверов/правил (2–5 сек, FakeIP сохранится)?",
+            "Перезапустить sing-box для применения новых серверов/правил (2–5 сек, FakeIP сохранится)?",
             default=True,
             console=console,
     ):
@@ -314,7 +312,6 @@ def switch_geo_mode_flow() -> bool:
 
     ensure_mode_rulesets(new_mode, force=False)
 
-    # If switching to a mode requiring AI/captcha check and saved servers were NOT checked for AI:
     need_ai = geo_mode_needs_ai_check(new_mode)
     already_checked_ai = bool(state.get("geo_last_checked_ai", False))
     has_sources = bool(str(state.get("geo_sub_url") or "").strip() or (state.get("geo_manual_links") or []))
@@ -367,7 +364,7 @@ def handle_geo_settings_submenu() -> None:
                 ("sources", "Задать / изменить ссылку подписки или ручные ключи"),
                 ("refresh", "Обновить подписку и переотобрать серверы прямо сейчас"),
                 ("show_top", f"Показать текущий топ-{ok_cnt} серверов (без секретов)"),
-                ("edit_domains", f"Открыть ручной список {RUNTIME_DOMAINS_GEO.name} в Блокноте"),
+                ("edit_domains", f"Открыть ручной список {RUNTIME_DOMAINS_GEO.name}"),
                 ("toggle_task", f"Автообновление (каждый час + 0 живых): {'Выключить' if task_on else 'Включить'}"),
                 ("back", "Назад"),
             ],
@@ -405,10 +402,7 @@ def handle_geo_settings_submenu() -> None:
             pause_enter(console, "Нажмите Enter для возврата...")
 
         elif sub == "edit_domains":
-            try:
-                subprocess.Popen(["notepad.exe", str(RUNTIME_DOMAINS_GEO)])
-                pause_enter(console,
-                            "Отредактируйте файл в Блокноте, сохраните и нажмите Enter для пересборки sing-box...")
+            if edit_text_file(RUNTIME_DOMAINS_GEO, console):
                 fresh_state = load_state()
                 fresh_mods = get_active_modules(fresh_state)
                 if GEO_OUTBOUNDS_FILE.exists():
@@ -417,8 +411,6 @@ def handle_geo_settings_submenu() -> None:
                     console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
                     if ok and is_geo_running(fresh_state):
                         offer_reload_singbox(fresh_mods, tunnel_mode="geo")
-            except Exception as exc:
-                console.print(f"[red]Не удалось открыть Блокнот: {exc}[/red]")
 
         elif sub == "toggle_task":
             if task_on:

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import subprocess
 from typing import TYPE_CHECKING
 
 from rich.console import Console
@@ -14,6 +12,7 @@ from core.orchestrator import (
     is_warp_fully_up,
     is_youtube_running,
 )
+from core.platform_utils import open_url_in_user_session
 from core.report_builder import is_telegram_running
 from core.ui_widgets import checkbox_menu, select_menu
 from core.updater import load_geosite_catalog
@@ -146,18 +145,13 @@ def format_service_status_plain(status: str) -> str:
 
 
 def needs_winws2(modules: list[str]) -> bool:
-    # WARP fetches zapret-win-bundle lazily inside modules/warp.py only if direct registration fails
+    # WARP fetches zapret2 lazily inside modules/warp.py only if direct registration fails
     return "youtube" in modules
 
 
 def open_url_safe(url: str) -> None:
-    try:
-        os.startfile(url)
-    except Exception:
-        try:
-            subprocess.Popen(["cmd.exe", "/c", "start", "", url])
-        except Exception as exc:
-            logger.warning("Failed to open URL %s: %s", url, exc)
+    if not open_url_in_user_session(url):
+        console.print(f"[dim]Откройте ссылку вручную: {url}[/dim]")
 
 
 def open_channel(direct: bool = False) -> None:

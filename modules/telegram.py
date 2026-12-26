@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING
 
 from config.settings import TG_PROXY_EXE, TG_PROXY_LOG_FILE, load_state, save_state
+from core.platform_utils import IS_LINUX, IS_WINDOWS
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -117,7 +118,7 @@ def _find_working_cf_domains(console: Console | None = None) -> list[str]:
 def configure_telegram_module(console: Console) -> tuple[bool, str]:
     """Pick fastest working tg-ws-proxy-rs settings (direct WS first, CF only as fallback)."""
     if not TG_PROXY_EXE.exists():
-        return False, "tg-ws-proxy.exe не найден."
+        return False, f"{TG_PROXY_EXE.name} не найден."
 
     state = load_state()
     secret = get_or_create_tg_secret()
@@ -128,7 +129,7 @@ def configure_telegram_module(console: Console) -> tuple[bool, str]:
         try:
             from core.orchestrator import stop_app_processes
 
-            stopped = stop_app_processes(("tg-ws-proxy.exe",), retries=1)
+            stopped = stop_app_processes((TG_PROXY_EXE.name,), retries=1)
             if stopped:
                 logger.info("Stopped existing tg-ws-proxy before reconfiguration: %s", stopped)
                 time.sleep(0.3)
@@ -149,8 +150,14 @@ def configure_telegram_module(console: Console) -> tuple[bool, str]:
         "--dc-ip", "4:149.154.167.220",
         "--check-listener",
     ]
-    res = subprocess.run(direct_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25)
-    if res.returncode == 0:
+    direct_ok = False
+    try:
+        res = subprocess.run(direct_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25)
+        direct_ok = res.returncode == 0
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("tg-ws-proxy direct check failed: %s", exc)
+
+    if direct_ok:
         state["tg_port"] = port
         state["tg_secret"] = secret
         state["tg_cf_domains"] = []
@@ -181,29 +188,38 @@ def check_tg_proxy_alive(port: int) -> bool:
 
 
 def ensure_tg_proxy_running(state: dict) -> tuple[bool, str]:
-    """Ensure tg-ws-proxy.exe is actually running and accepting connections on 127.0.0.1:port."""
+    """Ensure tg-ws-proxy is actually running and accepting connections on 127.0.0.1:port."""
     port = int(state.get("tg_port") or 1443)
     if check_tg_proxy_alive(port):
         return True, f"tg-ws-proxy уже запущен на 127.0.0.1:{port}."
 
     if not TG_PROXY_EXE.exists():
-        return False, "tg-ws-proxy.exe не найден."
+        return False, f"{TG_PROXY_EXE.name} не найден."
 
     cmd = [str(TG_PROXY_EXE)] + build_tg_proxy_args(state, with_log_file=True)
     logger.info("Launching background tg-ws-proxy: %s", cmd)
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS",
+                                                                          0)) if IS_WINDOWS else 0
     try:
-        proc = subprocess.Popen(cmd, creationflags=creationflags, close_fds=True)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL if IS_LINUX else None,
+            stdout=subprocess.DEVNULL if IS_LINUX else None,
+            stderr=subprocess.DEVNULL if IS_LINUX else None,
+            creationflags=creationflags,
+            start_new_session=IS_LINUX,
+            close_fds=True,
+        )
     except Exception as exc:
-        logger.exception("Failed to launch tg-ws-proxy.exe: %s", exc)
-        return False, f"Ошибка запуска tg-ws-proxy.exe: {exc}"
+        logger.exception("Failed to launch %s: %s", TG_PROXY_EXE.name, exc)
+        return False, f"Ошибка запуска {TG_PROXY_EXE.name}: {exc}"
 
     deadline = time.perf_counter() + 5.0
     while time.perf_counter() < deadline:
         if check_tg_proxy_alive(port):
             return True, f"tg-ws-proxy запущен в фоне на 127.0.0.1:{port} (PID {proc.pid})."
         if proc.poll() is not None:
-            return False, f"tg-ws-proxy.exe завершился сразу (код {proc.returncode}). Проверьте {TG_PROXY_LOG_FILE}."
+            return False, f"{TG_PROXY_EXE.name} завершился сразу (код {proc.returncode}). Проверьте {TG_PROXY_LOG_FILE}."
         time.sleep(0.25)
 
     return False, f"Порт 127.0.0.1:{port} не открылся за 5 сек. Проверьте {TG_PROXY_LOG_FILE}."
