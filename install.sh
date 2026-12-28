@@ -25,8 +25,8 @@ BIN_WRAPPER="/usr/local/bin/kalitka"
 on_error() {
     echo ""
     echo "[X] Ошибка установки/запуска (строка $1)." >&2
-    if [[ -t 0 ]]; then
-        read -r -p "Нажмите Enter для закрытия..." _ || true
+    if [[ -e /dev/tty ]]; then
+        read -r -p "Нажмите Enter для закрытия..." _ </dev/tty || true
     fi
 }
 trap 'on_error $LINENO' ERR
@@ -38,7 +38,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
     if [[ -n "$SCRIPT_SELF" && -f "$SCRIPT_SELF" ]]; then
         exec sudo bash "$SCRIPT_SELF" "$@"
     else
-        exec sudo bash -c "curl -fsSL '$SCRIPT_RAW_URL' | bash"
+        exec sudo bash -c "curl -fsSL '$SCRIPT_RAW_URL' -o /tmp/kalitka-install.sh && bash /tmp/kalitka-install.sh && rm -f /tmp/kalitka-install.sh"
     fi
 fi
 
@@ -51,7 +51,7 @@ ensure_apt_packages() {
 
     local missing=()
     command -v python3 >/dev/null 2>&1 || missing+=(python3)
-    python3 -m venv --help >/dev/null 2>&1 || missing+=(python3-venv)
+    python3 -c "import venv, ensurepip" >/dev/null 2>&1 || missing+=(python3-venv)
     command -v curl >/dev/null 2>&1 || missing+=(curl)
     command -v tar >/dev/null 2>&1 || missing+=(tar)
     command -v unzip >/dev/null 2>&1 || missing+=(unzip)
@@ -72,12 +72,13 @@ ensure_apt_packages
 mkdir -p "$APP_DIR"
 cd "$APP_DIR"
 
-# 3. Создание изолированного Python venv (1 раз; обходит ограничение PEP 668 в Ubuntu 24.04)
-if [[ ! -x "$PY_EXE" ]]; then
+# 3. Создание изолированного Python venv (пересоздаёт битый venv, если в нём нет pip)
+if [[ ! -x "$PY_EXE" ]] || ! "$PY_EXE" -m pip --version >/dev/null 2>&1; then
     echo "[*] Создаю виртуальное окружение Python (${VENV_DIR})..."
     rm -rf "$VENV_DIR"
     python3 -m venv "$VENV_DIR"
     "$PY_EXE" -m pip install --upgrade --quiet pip
+    rm -f "$REQ_HASH_FILE"
     echo "[OK] Python venv готов."
 fi
 
@@ -209,7 +210,10 @@ if [[ "$REQ_HASH" != "$SAVED_HASH" ]]; then
     echo "[OK] Зависимости установлены."
 fi
 
-# 6. Очистка экрана и запуск приложения
+# 6. Очистка экрана и запуск приложения (при запуске через пайп подключаем /dev/tty для стрелок)
 clear || true
 cd "$CODE_DIR"
+if [[ ! -t 0 && -e /dev/tty ]]; then
+    exec "$PY_EXE" "${CODE_DIR}/main.py" "$@" </dev/tty
+fi
 exec "$PY_EXE" "${CODE_DIR}/main.py" "$@"

@@ -9,7 +9,6 @@ from bench.auto_picker import pick_top_strategies
 from bench.circular import test_circular_strategy
 from bench.tester import YouTubeDeepTester
 from config.settings import (
-    GEO_OUTBOUNDS_FILE,
     RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
@@ -23,6 +22,7 @@ from core.orchestrator import (
     install_combine_autostart,
     is_any_combine_running,
     is_autostart_installed,
+    is_youtube_running,
     start_combine_foreground,
     start_youtube_only,
     stop_all_combine_processes,
@@ -64,13 +64,17 @@ logger = logging.getLogger(__name__)
 
 
 def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) -> None:
-    """Quick post-start YouTube check alongside kalitka-tun; auto-fallbacks across saved top-3 if needed."""
+    """Quick post-start YouTube check alongside kalitka-tun; auto-fallbacks across saved top-3 and restores original on total fail."""
     state = load_state()
     tunnel = get_active_tunnel(state)
     if "youtube" not in modules or tunnel not in ("warp", "geo"):
         return
     if tunnel == "geo" and str(state.get("geo_mode") or "smart") == "full":
         return
+
+    bundle = bundle or discover_bundle_paths()
+    if not is_youtube_running() and bundle is not None:
+        start_youtube_only(bundle)
 
     tunnel_label = "WARP" if tunnel == "warp" else "Подписка"
     tester = YouTubeDeepTester()
@@ -84,7 +88,17 @@ def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) 
     console.print(f"[yellow][!] После запуска {tunnel_label} TUN проверка YouTube не прошла: {err}[/yellow]")
     logger.warning("Post-start YouTube+TUN (%s) probe failed: %s", tunnel, err)
 
-    cur_id = str(state.get("selected_strategy_id") or "")
+    orig_strategy = {
+        "id": str(state.get("selected_strategy_id") or ""),
+        "name": str(state.get("selected_strategy_name") or ""),
+        "mode": str(state.get("selected_mode") or "catalog"),
+        "tcp_args": list(state.get("custom_tcp_args") or []),
+        "udp_args": list(state.get("custom_udp_args") or []),
+        "raw_args": list(state.get("custom_raw_args") or []),
+        "speed_mbps": float(state.get("last_speed_mbps") or 0.0),
+    }
+
+    cur_id = orig_strategy["id"]
     top3 = list(state.get("youtube_top_strategies") or [])
     alternatives = [entry for entry in top3 if str(entry.get("id") or "") != cur_id]
     if not alternatives:
@@ -120,8 +134,26 @@ def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) 
             return
         console.print(f"  [dim][FAIL] {yt_err}[/dim]")
 
+    # Restore original best strategy so user is not left on the slowest alternative
+    if orig_strategy["name"]:
+        save_youtube_strategy_state(
+            load_state(),
+            strategy_id=orig_strategy["id"] or "catalog",
+            strategy_name=orig_strategy["name"],
+            tcp_args=orig_strategy["tcp_args"],
+            udp_args=orig_strategy["udp_args"],
+            raw_args=orig_strategy["raw_args"],
+            speed_mbps=orig_strategy["speed_mbps"],
+            mode=orig_strategy["mode"],
+        )
+        stop_youtube_only()
+        start_youtube_only(bundle)
+        update_autostart_scripts_if_installed(bundle, modules)
+
     console.print(
-        f"[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с {tunnel_label} TUN — проверьте «Диагностика, логи».[/yellow]")
+        f"[yellow][!] Ни одна стратегия из топ-3 не прошла проверку рядом с {tunnel_label} TUN — "
+        f"возвращена исходная стратегия '{orig_strategy['name']}'.[/yellow]"
+    )
 
 
 def setup_youtube_module(
@@ -147,7 +179,7 @@ def setup_youtube_module(
         bundle = discover_bundle_paths()
 
     if bundle is None:
-        console.print("[red]Не удалось загрузить zapret-win-bundle для YouTube.[/red]")
+        console.print("[red]Не удалось загрузить zapret2 для YouTube.[/red]")
         return "home", None
 
     console.print("\n[bold cyan]=== Настройка модуля: YouTube (Zapret 2) ===[/bold cyan]")
@@ -323,11 +355,13 @@ def setup_warp_module(
         set_active: bool = True,
 ) -> bool:
     """Install or fully reinstall (delete warp_config.json + re-register, keep domains_warp.txt) WARP."""
+    yt_was_running = is_youtube_running()
     if run_preflight:
         stop_warp_only(clear_fakeip_db=True)
         if not ensure_no_vpn_conflicts():
             return False
-        if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
+        # Do NOT treat Kalitka's own running winws2/nfqws2 as a competing DPI tool
+        if not ensure_no_competitors(allow_own_winws2=True, interactive_kill=True):
             return False
         if not ensure_dns_ready():
             return False
@@ -348,7 +382,16 @@ def setup_warp_module(
         save_state(st)
 
     console.print("\n[bold cyan]=== Настройка модуля: Cloudflare WARP ===[/bold cyan]")
-    if not ensure_warp_registered(bundle, console):
+    need_temp_stop_yt = yt_was_running and (not WARP_CONFIG_FILE.exists())
+    if need_temp_stop_yt:
+        stop_youtube_only()
+    try:
+        reg_ok = ensure_warp_registered(bundle, console)
+    finally:
+        if need_temp_stop_yt:
+            start_youtube_only(bundle or discover_bundle_paths())
+
+    if not reg_ok:
         return False
 
     best_warp = pick_best_warp_profile(console)

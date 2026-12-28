@@ -40,7 +40,13 @@ from config.settings import (
     save_state,
 )
 from core.engine import Winws2Engine, build_winws2_args
-from core.linux_firewall import apply_kalitka_nftables, remove_kalitka_nftables, render_kalitka_nft_script
+from core.linux_firewall import (
+    DEFAULT_FWMARK,
+    FWMARK_RULE_PREF,
+    apply_kalitka_nftables,
+    remove_kalitka_nftables,
+    render_kalitka_nft_script,
+)
 from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.updater import BundlePaths, discover_bundle_paths
 from modules.discord import build_discord_raw_args
@@ -952,6 +958,7 @@ def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enab
     active = [m for m in enabled_modules if m != "discord"]
     tunnel = get_active_tunnel(state)
     py_exe = str(Path(sys.executable).resolve())
+    mark_spec = f"{hex(DEFAULT_FWMARK)}/{hex(DEFAULT_FWMARK)}"
 
     lines: list[str] = [
         "#!/usr/bin/env bash",
@@ -971,6 +978,10 @@ def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enab
                 "nft -f - <<'KALITKA_NFT'",
                 nft_script.rstrip("\n"),
                 "KALITKA_NFT",
+                f"ip -4 rule del fwmark {mark_spec} lookup main pref {FWMARK_RULE_PREF} >/dev/null 2>&1 || true",
+                f"ip -6 rule del fwmark {mark_spec} lookup main pref {FWMARK_RULE_PREF} >/dev/null 2>&1 || true",
+                f"ip -4 rule add fwmark {mark_spec} lookup main pref {FWMARK_RULE_PREF} >/dev/null 2>&1 || true",
+                f"ip -6 rule add fwmark {mark_spec} lookup main pref {FWMARK_RULE_PREF} >/dev/null 2>&1 || true",
                 f"cd {shlex.quote(str(bundle.winws2_exe.parent))}",
                 f"nohup {dpi_cmd} </dev/null >/dev/null 2>&1 &",
                 "sleep 0.9",
@@ -1022,6 +1033,8 @@ def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enab
         "#!/usr/bin/env bash",
         "set -u",
         f"{shlex.quote(py_exe)} -c 'import sys; sys.path.insert(0, {shlex.quote(str(PROJECT_ROOT))}); from core.orchestrator import stop_all_combine_processes; stop_all_combine_processes()' >/dev/null 2>&1 || true",
+        f"ip -4 rule del fwmark {mark_spec} lookup main pref {FWMARK_RULE_PREF} >/dev/null 2>&1 || true",
+        f"ip -6 rule del fwmark {mark_spec} lookup main pref {FWMARK_RULE_PREF} >/dev/null 2>&1 || true",
         "nft delete table inet kalitka >/dev/null 2>&1 || true",
         "if command -v resolvectl >/dev/null 2>&1; then resolvectl flush-caches >/dev/null 2>&1 || true; fi",
     ]
