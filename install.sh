@@ -172,10 +172,11 @@ if [[ "$NEED_APP_UPDATE" -eq 1 ]]; then
     fi
 fi
 
-# Сохраняем локальную копию install.sh как launcher.sh и команду /usr/local/bin/kalitka
+# Атомарное обновление launcher.sh через mv (чтобы работающий bash-процесс не сбился по смещению байтов)
 if [[ -f "${CODE_DIR}/install.sh" ]]; then
-    cp -f "${CODE_DIR}/install.sh" "$LAUNCHER_COPY"
-    chmod 0755 "$LAUNCHER_COPY"
+    cp -f "${CODE_DIR}/install.sh" "${LAUNCHER_COPY}.tmp"
+    chmod 0755 "${LAUNCHER_COPY}.tmp"
+    mv -f "${LAUNCHER_COPY}.tmp" "$LAUNCHER_COPY"
 fi
 
 if [[ -f "$LAUNCHER_COPY" ]]; then

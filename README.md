@@ -29,6 +29,12 @@ irm https://raw.githubusercontent.com/vitamin48/Kalitka/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/vitamin48/Kalitka/main/install.sh | sudo bash
 ```
 
+*Если в системе ещё не установлен `curl` (например, на свежей Ubuntu Desktop):*
+
+```bash
+sudo apt install -y curl && curl -fsSL https://raw.githubusercontent.com/vitamin48/Kalitka/main/install.sh | sudo bash
+```
+
 После установки Kalitka запускается из любого терминала командой **`kalitka`** (или через ярлык в меню приложений).
 
 ---
