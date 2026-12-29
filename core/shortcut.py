@@ -167,7 +167,8 @@ def _create_linux_shortcuts() -> tuple[bool, list[str]]:
             'exec bash "$LAUNCHER" "$@"\n'
         )
     else:
-        py_exe = str(Path(sys.executable).resolve())
+        # Keep sys.executable unresolved so Linux venv symlink stays bound to /opt/kalitka/venv
+        py_exe = sys.executable
         main_py = str(PROJECT_ROOT / "main.py")
         wrapper_body = (
             "#!/usr/bin/env bash\n"

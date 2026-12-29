@@ -191,7 +191,8 @@ def start_watchdog_detached() -> tuple[bool, str]:
     if is_watchdog_running():
         return True, "tunnel_watchdog уже запущен."
 
-    py_exe = str(Path(sys.executable).resolve())
+    # Keep sys.executable unresolved so Linux venv symlink (/opt/kalitka/venv/bin/python) loads pyvenv.cfg
+    py_exe = sys.executable
     cmd = [py_exe, str(WATCHDOG_SCRIPT)]
     flags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -199,7 +200,7 @@ def start_watchdog_detached() -> tuple[bool, str]:
         else 0
     )
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(PROJECT_ROOT),
             stdin=subprocess.DEVNULL,
@@ -213,12 +214,20 @@ def start_watchdog_detached() -> tuple[bool, str]:
         logger.exception("Failed to start tunnel_watchdog: %s", exc)
         return False, f"Ошибка запуска watchdog: {exc}"
 
-    deadline = time.perf_counter() + 3.0
+    deadline = time.perf_counter() + 1.0
     while time.perf_counter() < deadline:
-        if is_watchdog_running():
-            return True, "Watchdog автопереключения запущен."
+        rc = proc.poll()
+        if rc is not None:
+            logger.error("tunnel_watchdog exited immediately (rc=%s, python=%s)", rc, py_exe)
+            return False, f"Watchdog завершился сразу после запуска (код {rc})."
         time.sleep(0.2)
-    return True, "Watchdog автопереключения запущен в фоне."
+
+    if proc.poll() is None:
+        logger.info("Started tunnel_watchdog detached (PID=%d, python=%s)", proc.pid, py_exe)
+        return True, "Watchdog автопереключения запущен."
+    rc = proc.returncode
+    logger.error("tunnel_watchdog exited during startup check (rc=%s, python=%s)", rc, py_exe)
+    return False, f"Watchdog завершился сразу после запуска (код {rc})."
 
 
 def get_combine_status() -> dict[str, list[int]]:
@@ -1091,7 +1100,8 @@ def _ps_quote(val: str) -> str:
 def install_geo_updater_task() -> tuple[bool, str]:
     """Install hidden scheduled refresh every 5 min (hourly refresh + emergency 0-alive reload)."""
     script_path = PROJECT_ROOT / "geo_refresh.py"
-    py_exe = Path(sys.executable).resolve()
+    # Keep sys.executable unresolved so Linux venv symlink stays bound to /opt/kalitka/venv
+    py_exe = Path(sys.executable)
 
     if IS_LINUX:
         if not shutil.which("systemctl"):
@@ -1195,7 +1205,8 @@ def build_combined_winws2_raw_args(state: dict, enabled_modules: list[str]) -> l
 def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_modules: list[str]) -> None:
     active = [m for m in enabled_modules if m != "discord"]
     tunnel = get_active_tunnel(state)
-    py_exe = str(Path(sys.executable).resolve())
+    # Keep sys.executable unresolved so Linux venv symlink stays bound to /opt/kalitka/venv
+    py_exe = sys.executable
     mark_spec = f"{hex(DEFAULT_FWMARK)}/{hex(DEFAULT_FWMARK)}"
 
     lines: list[str] = [
@@ -1291,7 +1302,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
 
     active = [m for m in enabled_modules if m != "discord"]
     tunnel = get_active_tunnel(state)
-    py_exe = str(Path(sys.executable).resolve())
+    py_exe = sys.executable
     lines: list[str] = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$AppDir = {_ps_quote(str(APP_DIR))}',
@@ -1568,7 +1579,7 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
                         _configure_linux_tun_dns("kalitka-tun")
                 if tunnel in COMBO_TUNNEL_MODES and WATCHDOG_SCRIPT.exists():
                     time.sleep(1.0)
-                    wd_cmd = [str(Path(sys.executable).resolve()), str(WATCHDOG_SCRIPT)]
+                    wd_cmd = [sys.executable, str(WATCHDOG_SCRIPT)]
                     procs.append(
                         subprocess.Popen(
                             wd_cmd,
