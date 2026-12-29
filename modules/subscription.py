@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 import httpx
 
@@ -112,6 +112,14 @@ def _valid_port(port_val: Any) -> int | None:
     return None
 
 
+def _safe_url_port(sp: SplitResult) -> int | None:
+    """Safely read SplitResult.port (guards against ValueError on port ranges like 20000-30000)."""
+    try:
+        return _valid_port(sp.port)
+    except ValueError:
+        return None
+
+
 def _split_alpn(val: str) -> list[str]:
     return [p.strip() for p in val.split(",") if p.strip()]
 
@@ -200,7 +208,7 @@ def _build_transport(
 def _parse_vless(uri: str) -> tuple[ParsedNode | None, str]:
     sp = urlsplit(uri)
     host = sp.hostname or ""
-    port = _valid_port(sp.port)
+    port = _safe_url_port(sp)
     uuid = unquote(sp.username or "").strip()
     if not host or port is None or not uuid:
         return None, "invalid_vless"
@@ -272,7 +280,7 @@ def _parse_vless(uri: str) -> tuple[ParsedNode | None, str]:
 def _parse_trojan(uri: str) -> tuple[ParsedNode | None, str]:
     sp = urlsplit(uri)
     host = sp.hostname or ""
-    port = _valid_port(sp.port)
+    port = _safe_url_port(sp)
     password = unquote(sp.username or "").strip()
     if not host or port is None or not password:
         return None, "invalid_trojan"
@@ -340,7 +348,7 @@ def _parse_ss(uri: str) -> tuple[ParsedNode | None, str]:
         userinfo, hostport = body.rsplit("@", 1)
         sp = urlsplit(f"ss://{hostport}")
         host = sp.hostname or ""
-        port = _valid_port(sp.port)
+        port = _safe_url_port(sp)
         raw_user = unquote(userinfo)
         if ":" in raw_user:
             method, password = raw_user.split(":", 1)
@@ -364,7 +372,7 @@ def _parse_ss(uri: str) -> tuple[ParsedNode | None, str]:
         method, password = userinfo.split(":", 1)
         sp = urlsplit(f"ss://{hostport}")
         host = sp.hostname or ""
-        port = _valid_port(sp.port)
+        port = _safe_url_port(sp)
 
     method = method.strip().lower()
     if not host or port is None or not method or not password:
@@ -459,7 +467,7 @@ def _parse_hysteria2(uri: str) -> tuple[ParsedNode | None, str]:
     normalized = "https://" + uri.split("://", 1)[1]
     sp = urlsplit(normalized)
     host = sp.hostname or ""
-    port = _valid_port(sp.port)
+    port = _safe_url_port(sp)
     password = unquote(sp.username or "")
     if sp.password:
         password = f"{password}:{unquote(sp.password)}"
@@ -496,7 +504,7 @@ def _parse_hysteria2(uri: str) -> tuple[ParsedNode | None, str]:
 def _parse_tuic(uri: str) -> tuple[ParsedNode | None, str]:
     sp = urlsplit(uri)
     host = sp.hostname or ""
-    port = _valid_port(sp.port)
+    port = _safe_url_port(sp)
     uuid = unquote(sp.username or "").strip()
     password = unquote(sp.password or "").strip()
     if not host or port is None or not uuid:
@@ -558,7 +566,11 @@ def parse_subscription_content(raw_text: str) -> ParseResult:
         if not line.lower().startswith(SUPPORTED_SCHEMES):
             continue
         result.total_links += 1
-        node, err = parse_proxy_uri(line)
+        try:
+            node, err = parse_proxy_uri(line)
+        except Exception as exc:
+            logger.debug("Unexpected error parsing proxy URI: %s", exc)
+            node, err = None, "invalid_exception"
         if node is None:
             if err.startswith("unsupported_"):
                 result.skipped_unsupported += 1

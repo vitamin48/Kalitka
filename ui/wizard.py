@@ -7,8 +7,10 @@ from rich.panel import Panel
 
 from bench.auto_picker import pick_top_strategies
 from bench.circular import test_circular_strategy
+from bench.geo_picker import run_geo_picker
 from bench.tester import YouTubeDeepTester
 from config.settings import (
+    COMBO_TUNNEL_MODES,
     RUNTIME_DOMAINS_GEO,
     RUNTIME_DOMAINS_WARP,
     RUNTIME_DOMAINS_YOUTUBE,
@@ -34,12 +36,12 @@ from core.orchestrator import (
 from core.security_check import get_security_status
 from core.service import get_service_status, stop_and_delete_service
 from core.shortcut import create_shortcuts, has_all_shortcuts
-from core.ui_widgets import offer_open_tg_link, select_menu
+from core.ui_widgets import confirm_menu, offer_open_tg_link, select_menu
 from core.updater import BundlePaths, discover_bundle_paths, download_selected_rulesets
 from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import configure_telegram_module, ensure_tg_proxy_running, get_tg_proxy_link
 from modules.warp import ensure_warp_registered, pick_best_warp_profile
-from ui.geo_ui import run_geo_setup_flow
+from ui.geo_ui import ensure_mode_rulesets, run_geo_setup_flow
 from ui.preflight import (
     ensure_dns_ready,
     ensure_no_active_foreign_tun,
@@ -67,7 +69,7 @@ def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) 
     """Quick post-start YouTube check alongside kalitka-tun; auto-fallbacks across saved top-3 and restores original on total fail."""
     state = load_state()
     tunnel = get_active_tunnel(state)
-    if "youtube" not in modules or tunnel not in ("warp", "geo"):
+    if "youtube" not in modules or tunnel not in ("warp", "geo", *COMBO_TUNNEL_MODES):
         return
     if tunnel == "geo" and str(state.get("geo_mode") or "smart") == "full":
         return
@@ -76,7 +78,13 @@ def verify_youtube_with_singbox(bundle: BundlePaths | None, modules: list[str]) 
     if not is_youtube_running() and bundle is not None:
         start_youtube_only(bundle)
 
-    tunnel_label = "WARP" if tunnel == "warp" else "Подписка"
+    tunnel_labels = {
+        "warp": "WARP",
+        "geo": "Подписка",
+        "warp_geo": "Связка WARP→Подписка",
+        "geo_warp": "Связка Подписка→WARP",
+    }
+    tunnel_label = tunnel_labels.get(tunnel, tunnel)
     tester = YouTubeDeepTester()
     time.sleep(1.5)
     ok, status, ms, err = tester._check_youtube_page()
@@ -253,7 +261,7 @@ def setup_youtube_module(
             st["enabled_modules"] = cur_mods
             save_state(st)
         tunnel = get_active_tunnel(st)
-        if tunnel in ("warp", "geo"):
+        if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
             write_singbox_config(st, cur_mods, tunnel_mode=tunnel)
         if is_autostart_installed():
             update_autostart_scripts_if_installed(bundle, cur_mods)
@@ -312,7 +320,7 @@ def setup_telegram_module(
     if "warp" in cur_mods or "geo" in cur_mods:
         console.print(
             "[cyan]Режим связки:[/cyan] чаты и медиа через локальный прокси (127.0.0.1:1443), "
-            "а звонки идут через WARP или Подписку (в режимах А/Б)!"
+            "а звонки идут через WARP или Подписку (в режимах А/Б или в связке)!"
         )
         console.print(
             "[dim]Совет в Telegram: Настройки → Конфиденциальность → Звонки → Peer-to-Peer → «Никогда».[/dim]")
@@ -333,7 +341,7 @@ def setup_telegram_module(
         st["enabled_modules"] = cur_mods
         save_state(st)
     tunnel = get_active_tunnel(st)
-    if tunnel in ("warp", "geo"):
+    if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
         write_singbox_config(st, cur_mods, tunnel_mode=tunnel)
     if is_autostart_installed():
         update_autostart_scripts_if_installed(discover_bundle_paths(), cur_mods)
@@ -426,7 +434,10 @@ def setup_warp_module(
     for w in rs_warnings:
         console.print(f"  [yellow]! {w}[/yellow]")
 
-    cfg_path = write_singbox_config(state, cur_mods, tunnel_mode="warp")
+    target_tunnel = get_active_tunnel(state)
+    if target_tunnel not in ("warp", *COMBO_TUNNEL_MODES):
+        target_tunnel = "warp"
+    cfg_path = write_singbox_config(state, cur_mods, tunnel_mode=target_tunnel)
     sb_ok, sb_msg = validate_singbox_config(cfg_path)
     if sb_ok:
         console.print("[green][OK] Конфигурация WARP проверена успешно![/green]")
@@ -439,7 +450,7 @@ def setup_warp_module(
 
 
 def setup_geo_module(run_preflight: bool = True, set_active: bool = True) -> bool:
-    """Install or fully reinstall standalone Subscription (independent from WARP)."""
+    """Install or fully reinstall Subscription (standalone or used in combo with WARP)."""
     if run_preflight:
         stop_warp_only(clear_fakeip_db=True)
         if not ensure_no_vpn_conflicts():
@@ -456,7 +467,8 @@ def setup_geo_module(run_preflight: bool = True, set_active: bool = True) -> boo
 
     console.print("\n[bold cyan]=== Настройка модуля: Подписка (добавить свою конфигурацию) ===[/bold cyan]")
     console.print(f"[dim]Ручной список доменов для геоблока (сохраняется): {RUNTIME_DOMAINS_GEO}[/dim]")
-    geo_ok = run_geo_setup_flow(modules, ask_sources=True, ask_mode=True)
+    is_combo = get_active_tunnel(state) in COMBO_TUNNEL_MODES
+    geo_ok = run_geo_setup_flow(modules, ask_sources=True, ask_mode=(not is_combo))
     if geo_ok:
         st = load_state()
         if set_active:
@@ -469,7 +481,7 @@ def setup_geo_module(run_preflight: bool = True, set_active: bool = True) -> boo
 
 def run_foreground_combine(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
     tunnel = get_active_tunnel(load_state())
-    if tunnel in ("warp", "geo") or needs_winws2(enabled_modules):
+    if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES) or needs_winws2(enabled_modules):
         if not ensure_no_active_foreign_tun():
             return
     if not ensure_no_competitors(allow_own_winws2=False, interactive_kill=True):
@@ -500,14 +512,14 @@ def ask_after_finish(autostart_active: bool, modules: list[str]) -> str:
     if autostart_active:
         tunnel_tip = (
             "\n\n[yellow]Совет по работе со сторонними VPN:[/yellow] перед включением стороннего VPN\n"
-            "остановите WARP или Подписку в разделе «Управление сервисами»,\n"
+            "остановите WARP, Подписку или связку в разделе «Управление сервисами»,\n"
             "а после отключения VPN — там же включите обратно."
-            if tunnel in ("warp", "geo")
+            if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES)
             else ""
         )
         geo_tip = (
-            "\n[cyan]Автообновление Подписки:[/cyan] задача KalitkaGeoUpdater проверяет серверы каждые 5 мин "
-            "и обновляет топ-15 раз в час."
+            "\n[cyan]Автообновление Подписки:[/cyan] проверка серверов каждые 5 мин "
+            "и обновление топ-15 раз в час."
             if "geo" in modules
             else ""
         )
@@ -604,12 +616,12 @@ def run_first_run_wizard() -> str:
     if "telegram" in modules:
         setup_telegram_module(regenerate_secret=False, run_preflight=False, start_after=False, offer_link=False)
 
-    # 3. Cloudflare WARP (independent from Subscription)
+    # 3. Cloudflare WARP
     warp_ready = False
     if "warp" in modules:
         warp_ready = setup_warp_module(bundle=bundle, is_reinstall=False, run_preflight=False, set_active=False)
 
-    # 4. Subscription (independent from WARP; modes A / B / C)
+    # 4. Subscription
     geo_ready = False
     if "geo" in modules:
         geo_ready = setup_geo_module(run_preflight=False, set_active=False)
@@ -618,21 +630,37 @@ def run_first_run_wizard() -> str:
                 "[yellow][!] Модуль «Подписка» пока не настроен (можно настроить позже в «Управление сервисами → Подписка»).[/yellow]"
             )
 
-    # Choose which tunnel to activate if both WARP and Subscription were set up
+    # Choose active tunnel / combo mode if both WARP and Subscription were set up
     st = load_state()
     if warp_ready and geo_ready:
         chosen_tunnel = select_menu(
-            title="Настроены и WARP, и Подписка. Что запустить сейчас по умолчанию?",
+            title="Настроены и WARP, и Подписка. Какой режим запустить по умолчанию?",
             options=[
-                ("geo", "Подписка (выбранный вами режим А/Б/В)"),
-                ("warp", "Cloudflare WARP"),
+                ("warp_geo", "Связка: WARP → Подписка (AI через Подписку, всегда режим Б) — рекомендуется"),
+                ("geo_warp", "Связка: Подписка → WARP (AI через Подписку, всегда режим Б)"),
+                ("geo", "Только Подписка (выбранный вами режим А/Б/В)"),
+                ("warp", "Только Cloudflare WARP"),
             ],
             default_index=0,
             console=console,
-            subtitle="Одновременно работает что-то одно. Переключиться можно в любой момент в «Управление сервисами».",
+            subtitle="В связке переключение при сбое идёт автоматически. Режим можно сменить в любой момент.",
             allow_esc=False,
             box_title="ВЫБОР",
         )
+        if chosen_tunnel in COMBO_TUNNEL_MODES:
+            ensure_mode_rulesets("smart", force=False)
+            if not bool(st.get("geo_last_checked_ai", False)):
+                console.print(
+                    "[yellow][!] Ранее серверы отбирались БЕЗ проверки AI Studio и капчи Gemini.[/yellow]"
+                )
+                if confirm_menu(
+                        "Перепрогнать отбор серверов с проверкой AI/геоблока прямо сейчас?",
+                        default=True,
+                        console=console,
+                ):
+                    ok, _, msg = run_geo_picker(console=console, save_on_success=True, check_geoblock=True)
+                    console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
+                    st = load_state()
         st["active_tunnel"] = chosen_tunnel
         save_state(st)
     elif geo_ready:
@@ -656,7 +684,7 @@ def run_first_run_wizard() -> str:
     act = select_menu(
         title="Установить автозапуск после перезагрузки?",
         options=[
-            ("autostart", "Да — установить в Планировщик заданий и сразу запустить в фоне (рекомендуется)"),
+            ("autostart", "Да — установить автозапуск и сразу запустить в фоне (рекомендуется)"),
             ("foreground", "Нет — запустить только сейчас в этом окне"),
             ("home", "Перейти в Главное меню"),
         ],

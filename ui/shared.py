@@ -5,8 +5,17 @@ from typing import TYPE_CHECKING
 
 from rich.console import Console
 
-from config.settings import GEO_OUTBOUNDS_FILE, RUNTIME_DOMAINS_WARP, WARP_CONFIG_FILE, load_state, save_state
+from config.settings import (
+    COMBO_TUNNEL_MODES,
+    GEO_OUTBOUNDS_FILE,
+    RUNTIME_DOMAINS_WARP,
+    WARP_CONFIG_FILE,
+    load_state,
+    save_state,
+)
 from core.orchestrator import (
+    get_active_tunnel,
+    is_combo_running,
     is_geo_running,
     is_telegram_proxy_running,
     is_warp_fully_up,
@@ -16,6 +25,7 @@ from core.platform_utils import open_url_in_user_session
 from core.report_builder import is_telegram_running
 from core.ui_widgets import checkbox_menu, select_menu
 from core.updater import load_geosite_catalog
+from tunnel_watchdog import read_tunnel_status
 
 if TYPE_CHECKING:
     from core.orchestrator import ServicesSnapshot
@@ -35,7 +45,7 @@ MODULE_META = [
     # ("discord", "Discord (Zapret 2 / TCP + UDP STUN/Media)"),  # Временно отключён
     ("telegram", "Telegram (tg-ws-proxy-rs, 127.0.0.1:1443; звонки — через WARP или Подписку)"),
     ("warp", "Cloudflare WARP (Прокси, открывает сайты без геоблока)"),
-    ("geo", "Подписка (добавить свою конфигурацию; работает отдельно от WARP)"),
+    ("geo", "Подписка (своя конфигурация; отдельно или в связке с WARP)"),
 ]
 
 ALL_SERVICE_IDS: tuple[str, ...] = ("youtube", "telegram", "warp", "geo")
@@ -57,6 +67,20 @@ GEO_MODE_SHORT = {
     "full": "А: Весь трафик",
     "smart": "Б: Умная маршрутизация",
     "geo_only": "В: Только геоблок",
+}
+
+TUNNEL_MODE_LABELS = {
+    "warp": "Только WARP",
+    "geo": "Только Подписка (выбор режимов А / Б / В)",
+    "warp_geo": "Связка: WARP → Подписка (AI через Подписку, всегда режим Б)",
+    "geo_warp": "Связка: Подписка → WARP (AI через Подписку, всегда режим Б)",
+}
+
+TUNNEL_MODE_SHORT = {
+    "warp": "Только WARP",
+    "geo": "Только Подписка",
+    "warp_geo": "WARP → Подписка",
+    "geo_warp": "Подписка → WARP",
 }
 
 
@@ -85,6 +109,53 @@ def is_module_installed(module_id: str, state: dict | None = None) -> bool:
     if module_id == "geo":
         return GEO_OUTBOUNDS_FILE.exists()
     return False
+
+
+def is_combo_available(state: dict | None = None) -> tuple[bool, list[str]]:
+    """Check whether both WARP and Subscription are installed and ready for combo mode."""
+    st = state if state is not None else load_state()
+    missing: list[str] = []
+    if not is_module_installed("warp", st):
+        missing.append("WARP")
+    if not is_module_installed("geo", st):
+        missing.append("Подписка")
+    return (len(missing) == 0), missing
+
+
+def format_combo_status_summary(state: dict | None = None, snap: ServicesSnapshot | None = None) -> str:
+    """Return human-readable live status of the WARP+Subscription failover combo."""
+    st = state if state is not None else load_state()
+    mode = get_active_tunnel(st)
+    if mode not in COMBO_TUNNEL_MODES:
+        return TUNNEL_MODE_SHORT.get(mode, "выкл")
+
+    running = is_combo_running(st) if snap is None else (
+            bool(snap.service_states.get("warp")) and bool(snap.service_states.get("geo"))
+    )
+    if not running:
+        return f"остановлена ({TUNNEL_MODE_SHORT.get(mode, mode)})"
+
+    ts = read_tunnel_status()
+    t_out = str(ts.get("tunnel_out") or ("warp-out" if mode == "warp_geo" else "geo-out"))
+    a_out = str(ts.get("ai_out") or "geo-out")
+    w_alive = ts.get("warp_alive")
+    g_alive = ts.get("geo_alive")
+
+    if mode == "warp_geo":
+        if t_out == "geo-out":
+            main_txt = "[yellow]РЕЗЕРВ: Подписка[/yellow] (WARP недоступен)"
+        else:
+            main_txt = "[green]WARP активен[/green]"
+    else:
+        if t_out == "warp-out":
+            main_txt = "[yellow]РЕЗЕРВ: WARP[/yellow] (Подписка недоступна)"
+        else:
+            main_txt = "[green]Подписка активна[/green]"
+
+    ai_txt = "Подписка" if a_out == "geo-out" else "[yellow]WARP (резерв)[/yellow]"
+    if w_alive is False and g_alive is False:
+        main_txt = "[red]ОБА КАНАЛА НЕДОСТУПНЫ[/red]"
+    return f"{main_txt} | AI: {ai_txt}"
 
 
 def is_any_module_configured(state: dict | None = None, autostart_installed: bool = False) -> bool:
@@ -120,7 +191,8 @@ def get_service_status(
     if module_id == "telegram":
         return "running" if is_telegram_proxy_running() else "stopped"
     if module_id == "warp":
-        return "running" if is_warp_fully_up() else "stopped"
+        return "running" if (
+                    is_warp_fully_up() and get_active_tunnel(st) in ("warp", *COMBO_TUNNEL_MODES)) else "stopped"
     if module_id == "geo":
         return "running" if is_geo_running(st) else "stopped"
     return "stopped"
@@ -173,7 +245,7 @@ def select_modules_menu(current: list[str]) -> list[str]:
         console=console,
         subtitle=(
             "Стрелки ↑/↓ — перемещение, Пробел — отметить, Enter — подтвердить.\n"
-            "WARP и Подписка можно настроить оба, но одновременно работает что-то одно."
+            "Если выбрать и WARP, и Подписку — можно включить связку с автопереключением (режим Б)."
         ),
         require_one=True,
         box_title="МЕНЮ",

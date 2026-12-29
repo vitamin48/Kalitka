@@ -25,6 +25,7 @@ from config.settings import (
     TG_PROXY_LOG_FILE,
     USQUE_LOG_FILE,
     WARP_CONFIG_FILE,
+    WATCHDOG_LOG_FILE,
     WINWS2_DEBUG_LOG,
     load_state,
 )
@@ -34,6 +35,7 @@ from core.platform_utils import IS_LINUX, IS_WINDOWS, get_real_user, has_linux_g
 from core.process_guard import check_competitors, get_active_foreign_tun_adapters
 from core.security_check import get_security_status
 from core.shortcut import get_desktop_dir, has_all_shortcuts
+from tunnel_watchdog import is_watchdog_running, read_tunnel_status
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,7 @@ LOG_FILES: list[tuple[str, Path]] = [
     ("logs/kalitka.log", MAIN_LOG_FILE),
     ("logs/singbox.log", SINGBOX_LOG_FILE),
     ("logs/usque.log", USQUE_LOG_FILE),
+    ("logs/watchdog.log", WATCHDOG_LOG_FILE),
     ("logs/tg_proxy.log", TG_PROXY_LOG_FILE),
     ("logs/geo_updater.log", GEO_LOG_FILE),
     ("logs/winws2_debug.log", WINWS2_DEBUG_LOG),
@@ -201,7 +204,7 @@ def _sanitize_singbox_config_json(raw_text: str) -> str:
             if not isinstance(ob, dict):
                 continue
             tag = str(ob.get("tag") or "")
-            if tag in ("direct", "warp-out", "geo-out"):
+            if tag in ("direct", "warp-out", "geo-out", "tunnel-out", "ai-out"):
                 continue
             for key in ("server", "uuid", "password"):
                 if ob.get(key):
@@ -233,7 +236,7 @@ def _sanitize_singbox_config_json(raw_text: str) -> str:
 
 
 def _parse_log_line_utc(line: str, local_tz: timezone) -> datetime | None:
-    """Parse timestamps from Kalitka, sing-box, usque, and tg-ws-proxy logs into UTC datetime."""
+    """Parse timestamps from Kalitka, sing-box, usque, watchdog, and tg-ws-proxy logs into UTC datetime."""
     m = _ISO_TS_RE.match(line)
     if m:
         dt_part, tz_part = m.group(1), m.group(2)
@@ -401,6 +404,7 @@ def _build_summary_text(state: dict, window_label: str) -> str:
     comp = check_competitors(own_winws2_running=bool(combine_status.get(dpi_key)), check_tuns=True)
     diag = diagnose_youtube_dns("www.youtube.com")
     foreign_tuns = get_active_foreign_tun_adapters()
+    tun_status = read_tunnel_status()
 
     lines = [
         f"Kalitka Diagnostic Report ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
@@ -410,6 +414,8 @@ def _build_summary_text(state: dict, window_label: str) -> str:
         f"Python            : {sys.version.split()[0]}",
         f"Enabled modules   : {state.get('enabled_modules')}",
         f"Active tunnel     : {state.get('active_tunnel')}",
+        f"Watchdog running  : {is_watchdog_running()}",
+        f"Tunnel status     : {tun_status or '<none>'}",
         f"Autostart         : {is_autostart_installed()}",
         f"Geo updater       : {is_geo_updater_installed()}",
         f"Sub mode / AI chk : {state.get('geo_mode')} / {state.get('geo_last_checked_ai')}",

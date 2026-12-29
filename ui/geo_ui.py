@@ -8,7 +8,14 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 from bench.geo_picker import run_geo_picker
-from config.settings import GEO_OUTBOUNDS_FILE, RULESETS_DIR, RUNTIME_DOMAINS_GEO, load_state, save_state
+from config.settings import (
+    COMBO_TUNNEL_MODES,
+    GEO_OUTBOUNDS_FILE,
+    RULESETS_DIR,
+    RUNTIME_DOMAINS_GEO,
+    load_state,
+    save_state,
+)
 from core.orchestrator import (
     get_active_tunnel,
     install_geo_updater_task,
@@ -45,7 +52,8 @@ from ui.shared import (
 def show_geo_warning() -> None:
     console.print(Panel(
         "[bold yellow]ВАЖНО О МОДУЛЕ «ПОДПИСКА (ДОБАВИТЬ СВОЮ КОНФИГУРАЦИЮ)»[/bold yellow]\n\n"
-        "• Подписка работает [bold]отдельно от WARP[/bold] (одновременно активен только один из двух).\n"
+        "• Подписка может работать [bold]отдельно от WARP[/bold] (режимы А / Б / В) "
+        "или в [bold]связке с WARP[/bold] с автопереключением (всегда режим Б).\n"
         "• Если вы используете [bold]публичную[/bold] бесплатную подписку — её выходными серверами "
         "управляют неизвестные лица. Для важных аккаунтов лучше выбирать режим «В. Только геоблок» "
         "или использовать свой VPS.",
@@ -72,9 +80,7 @@ def select_geo_mode_menu(current: str | None = None, allow_cancel: bool = True) 
         options=options,
         default_index=default_idx,
         console=console,
-        subtitle=(
-            "+"
-        ),
+        subtitle="Применяется в режиме «Только Подписка». В связке с WARP всегда используется вариант Б.",
         allow_esc=allow_cancel,
         esc_value="cancel" if allow_cancel else None,
         box_title="РЕЖИМ ПОДПИСКИ",
@@ -244,16 +250,18 @@ def offer_reload_singbox(modules: list[str], tunnel_mode: str | None = None) -> 
         mode = tunnel_mode or get_active_tunnel(load_state())
         ok, msg = restart_singbox_only(modules, tunnel_mode=mode)
         console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
-        if ok and mode == "geo":
+        if ok and mode in ("geo", *COMBO_TUNNEL_MODES):
             console.print(
                 "[dim]Подождите 10–15 сек, пока sing-box выберет лучший сервер — статус виден в «Диагностика, логи».[/dim]"
             )
 
 
 def run_geo_setup_flow(modules: list[str], ask_sources: bool = True, ask_mode: bool = False) -> bool:
-    """Interactive setup & server selection for the standalone Subscription module."""
+    """Interactive setup & server selection for the Subscription module."""
     prepare_module_binaries(["geo"], force=False)
     state = load_state()
+    active_tunnel = get_active_tunnel(state)
+    is_combo = active_tunnel in COMBO_TUNNEL_MODES
 
     if ask_mode:
         chosen_mode = select_geo_mode_menu(str(state.get("geo_mode") or "smart"), allow_cancel=True)
@@ -262,16 +270,16 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True, ask_mode: b
         state["geo_mode"] = chosen_mode
         save_state(state)
     else:
-        chosen_mode = str(state.get("geo_mode") or "smart")
+        chosen_mode = "smart" if is_combo else str(state.get("geo_mode") or "smart")
 
-    ensure_mode_rulesets(chosen_mode, force=False)
+    ensure_mode_rulesets("smart" if is_combo else chosen_mode, force=False)
 
     has_sources = bool(str(state.get("geo_sub_url") or "").strip() or (state.get("geo_manual_links") or []))
     if ask_sources or not has_sources:
         if not configure_geo_sources():
             return False
 
-    check_ai = geo_mode_needs_ai_check(chosen_mode)
+    check_ai = True if is_combo else geo_mode_needs_ai_check(chosen_mode)
     ok, top, msg = run_geo_picker(console=console, save_on_success=True, check_geoblock=check_ai)
     console.print(f"[{'green' if ok else 'yellow'}]{msg}[/{'green' if ok else 'yellow'}]")
     if not ok or not top:
@@ -282,15 +290,18 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True, ask_mode: b
     if "geo" not in cur_mods:
         cur_mods.append("geo")
     st["enabled_modules"] = cur_mods
-    st["geo_mode"] = chosen_mode
+    if not is_combo:
+        st["geo_mode"] = chosen_mode
     save_state(st)
 
-    cfg_path = write_singbox_config(st, cur_mods, tunnel_mode="geo")
+    target_tunnel = active_tunnel if is_combo else "geo"
+    cfg_path = write_singbox_config(st, cur_mods, tunnel_mode=target_tunnel)
     sb_ok, sb_msg = validate_singbox_config(cfg_path)
     if sb_ok:
         console.print("[green][OK] Конфигурация sing-box для Подписки проверена успешно![/green]")
+        effective_mode = "smart" if is_combo else chosen_mode
         console.print(
-            f"[dim]Режим: {GEO_MODE_SHORT.get(chosen_mode, chosen_mode)}. После запуска подождите 10–15 сек.[/dim]"
+            f"[dim]Режим: {GEO_MODE_SHORT.get(effective_mode, effective_mode)}. После запуска подождите 10–15 сек.[/dim]"
         )
     else:
         console.print(f"[red]Ошибка проверки sing-box: {sb_msg}[/red]")
@@ -301,6 +312,17 @@ def run_geo_setup_flow(modules: list[str], ask_sources: bool = True, ask_mode: b
 def switch_geo_mode_flow() -> bool:
     """Switch Subscription mode between A (full), B (smart), and C (geo_only)."""
     state = load_state()
+    active_tunnel = get_active_tunnel(state)
+    if active_tunnel in COMBO_TUNNEL_MODES:
+        console.print(
+            "[yellow][!] Сейчас активна связка WARP + Подписка — в связке всегда используется "
+            "вариант Б (Умная маршрутизация).[/yellow]\n"
+            "[dim]Выбор А/Б/В доступен только в режиме «Только Подписка». "
+            "Переключить режим туннеля можно в «Управление сервисами → Связка (WARP + Подписка)» "
+            "или в «Настройки → Режим туннеля / Связка».[/dim]"
+        )
+        return False
+
     cur_mode = str(state.get("geo_mode") or "smart")
     new_mode = select_geo_mode_menu(cur_mode, allow_cancel=True)
     if new_mode is None or new_mode == cur_mode:
@@ -348,7 +370,9 @@ def handle_geo_settings_submenu() -> None:
     while True:
         state = load_state()
         modules = get_active_modules(state)
-        cur_mode = str(state.get("geo_mode") or "smart")
+        active_tunnel = get_active_tunnel(state)
+        is_combo = active_tunnel in COMBO_TUNNEL_MODES
+        cur_mode = "smart" if is_combo else str(state.get("geo_mode") or "smart")
         has_url = bool(str(state.get("geo_sub_url") or "").strip())
         manual_cnt = len(state.get("geo_manual_links") or [])
         last_ts = float(state.get("geo_last_updated") or 0.0)
@@ -391,11 +415,17 @@ def handle_geo_settings_submenu() -> None:
             if configure_geo_sources():
                 if confirm_menu("Сразу прогнать отбор серверов?", default=True, console=console):
                     if run_geo_setup_flow(modules, ask_sources=False, ask_mode=False):
-                        offer_reload_singbox(get_active_modules(load_state()), tunnel_mode="geo")
+                        offer_reload_singbox(
+                            get_active_modules(load_state()),
+                            tunnel_mode=active_tunnel if is_combo else "geo",
+                        )
 
         elif sub == "refresh":
             if run_geo_setup_flow(modules, ask_sources=False, ask_mode=False):
-                offer_reload_singbox(get_active_modules(load_state()), tunnel_mode="geo")
+                offer_reload_singbox(
+                    get_active_modules(load_state()),
+                    tunnel_mode=active_tunnel if is_combo else "geo",
+                )
 
         elif sub == "show_top":
             print_saved_geo_nodes()
@@ -405,12 +435,14 @@ def handle_geo_settings_submenu() -> None:
             if edit_text_file(RUNTIME_DOMAINS_GEO, console):
                 fresh_state = load_state()
                 fresh_mods = get_active_modules(fresh_state)
+                fresh_tunnel = get_active_tunnel(fresh_state)
                 if GEO_OUTBOUNDS_FILE.exists():
-                    cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode="geo")
+                    target = fresh_tunnel if fresh_tunnel in COMBO_TUNNEL_MODES else "geo"
+                    cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode=target)
                     ok, msg = validate_singbox_config(cfg_path)
                     console.print(f"[{'green' if ok else 'red'}]sing-box check: {msg}[/{'green' if ok else 'red'}]")
                     if ok and is_geo_running(fresh_state):
-                        offer_reload_singbox(fresh_mods, tunnel_mode="geo")
+                        offer_reload_singbox(fresh_mods, tunnel_mode=target)
 
         elif sub == "toggle_task":
             if task_on:

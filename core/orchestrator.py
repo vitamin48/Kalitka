@@ -18,6 +18,7 @@ from config.settings import (
     APP_DIR,
     AUTOSTART_TASK_NAME,
     BG_RUNNER_PS1,
+    COMBO_TUNNEL_MODES,
     GEO_BG_RUNNER_PS1,
     GEO_LAUNCH_VBS,
     GEO_OUTBOUNDS_FILE,
@@ -33,9 +34,11 @@ from config.settings import (
     SINGBOX_CONFIG_FILE,
     SINGBOX_EXE,
     TG_PROXY_EXE,
+    TUNNEL_STATUS_FILE,
     USQUE_EXE,
     USQUE_LOG_FILE,
     WARP_CONFIG_FILE,
+    WATCHDOG_PID_FILE,
     load_state,
     save_state,
 )
@@ -76,6 +79,8 @@ _WINDIVERT_USERS = {
     "spoofdpi.exe",
 }
 
+WATCHDOG_SCRIPT = PROJECT_ROOT / "tunnel_watchdog.py"
+
 LINUX_SERVICE_NAME = "kalitka.service"
 LINUX_SERVICE_UNIT = Path("/etc/systemd/system/kalitka.service")
 LINUX_GEO_SERVICE_UNIT = Path("/etc/systemd/system/kalitka-geo.service")
@@ -106,6 +111,116 @@ def _is_our_proc(proc: psutil.Process) -> bool:
         return False
 
 
+def _is_watchdog_proc(proc: psutil.Process) -> bool:
+    try:
+        cmdline = " ".join(proc.cmdline() or []).lower()
+        return "tunnel_watchdog.py" in cmdline
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+
+
+def is_watchdog_running() -> bool:
+    if WATCHDOG_PID_FILE.exists():
+        try:
+            pid = int(WATCHDOG_PID_FILE.read_text(encoding="ascii").strip())
+            if pid > 0 and psutil.pid_exists(pid) and _is_watchdog_proc(psutil.Process(pid)):
+                return True
+        except (OSError, ValueError, psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            if _is_watchdog_proc(proc):
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return False
+
+
+def stop_watchdog_only(clear_status: bool = True) -> list[str]:
+    stopped: list[str] = []
+    seen_pids: set[int] = set()
+
+    if WATCHDOG_PID_FILE.exists():
+        try:
+            pid = int(WATCHDOG_PID_FILE.read_text(encoding="ascii").strip())
+            if pid > 0 and pid != os.getpid() and psutil.pid_exists(pid):
+                proc = psutil.Process(pid)
+                if _is_watchdog_proc(proc):
+                    seen_pids.add(pid)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    stopped.append(f"Остановлен watchdog (PID {pid})")
+        except (OSError, ValueError, psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            pid = int(proc.info["pid"])
+            if pid == os.getpid() or pid in seen_pids:
+                continue
+            if _is_watchdog_proc(proc):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                stopped.append(f"Остановлен watchdog (PID {pid})")
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    try:
+        WATCHDOG_PID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if clear_status:
+        try:
+            TUNNEL_STATUS_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return stopped
+
+
+def start_watchdog_detached() -> tuple[bool, str]:
+    if not WATCHDOG_SCRIPT.exists():
+        return False, "Не найден tunnel_watchdog.py."
+    if is_watchdog_running():
+        return True, "tunnel_watchdog уже запущен."
+
+    py_exe = str(Path(sys.executable).resolve())
+    cmd = [py_exe, str(WATCHDOG_SCRIPT)]
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        if IS_WINDOWS
+        else 0
+    )
+    try:
+        subprocess.Popen(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            start_new_session=IS_LINUX,
+            close_fds=True,
+        )
+    except Exception as exc:
+        logger.exception("Failed to start tunnel_watchdog: %s", exc)
+        return False, f"Ошибка запуска watchdog: {exc}"
+
+    deadline = time.perf_counter() + 3.0
+    while time.perf_counter() < deadline:
+        if is_watchdog_running():
+            return True, "Watchdog автопереключения запущен."
+        time.sleep(0.2)
+    return True, "Watchdog автопереключения запущен в фоне."
+
+
 def get_combine_status() -> dict[str, list[int]]:
     running: dict[str, list[int]] = {name: [] for name in OUR_BINARIES}
     for proc in psutil.process_iter(["pid", "name"]):
@@ -124,19 +239,24 @@ def is_any_combine_running() -> bool:
 
 
 def get_active_tunnel(state: dict | None = None) -> str:
-    """Return the active mutually-exclusive tunnel module: 'warp', 'geo', or ''."""
+    """Return the active tunnel mode: 'warp', 'geo', 'warp_geo', 'geo_warp', or ''."""
     st = state if state is not None else load_state()
     modules = list(st.get("enabled_modules") or [])
     saved = str(st.get("active_tunnel") or "")
-    if saved == "geo" and "geo" in modules and GEO_OUTBOUNDS_FILE.exists():
+    has_warp = "warp" in modules and WARP_CONFIG_FILE.exists()
+    has_geo = "geo" in modules and GEO_OUTBOUNDS_FILE.exists()
+
+    if saved in COMBO_TUNNEL_MODES and has_warp and has_geo:
+        return saved
+    if saved == "geo" and has_geo:
         return "geo"
-    if saved == "warp" and "warp" in modules and WARP_CONFIG_FILE.exists():
+    if saved == "warp" and has_warp:
         return "warp"
-    if "geo" in modules and GEO_OUTBOUNDS_FILE.exists() and "warp" not in modules:
+    if has_geo and not has_warp:
         return "geo"
-    if "warp" in modules and WARP_CONFIG_FILE.exists():
+    if has_warp:
         return "warp"
-    if "geo" in modules and GEO_OUTBOUNDS_FILE.exists():
+    if has_geo:
         return "geo"
     return ""
 
@@ -320,7 +440,8 @@ def stop_app_processes(targets: tuple[str, ...] = ALL_APP_BINARIES, retries: int
 
 
 def stop_all_combine_processes() -> list[str]:
-    stopped = _stop_targets((_SB_BIN, _USQUE_BIN, _TG_BIN, _DPI_BIN))
+    stopped = stop_watchdog_only(clear_status=True)
+    stopped.extend(_stop_targets((_SB_BIN, _USQUE_BIN, _TG_BIN, _DPI_BIN)))
     if any(_SB_BIN in s for s in stopped):
         _wait_adapter_gone("kalitka-tun", timeout_sec=6.0)
     if IS_LINUX:
@@ -365,17 +486,23 @@ def get_services_snapshot(modules: list[str] | None = None, state: dict | None =
     sb_alive = bool(combine_status.get(_SB_BIN))
     tun_up = is_adapter_up("kalitka-tun") if sb_alive else False
     active_tunnel = get_active_tunnel(st)
+    combo_up = u_alive and sb_alive and tun_up and GEO_OUTBOUNDS_FILE.exists() and (active_tunnel in COMBO_TUNNEL_MODES)
 
     if "warp" in active_modules:
-        service_states["warp"] = u_alive and sb_alive and tun_up
-    if "geo" in active_modules:
-        service_states["geo"] = (
-                (not u_alive)
-                and sb_alive
-                and tun_up
-                and active_tunnel == "geo"
-                and GEO_OUTBOUNDS_FILE.exists()
+        service_states["warp"] = (
+            (u_alive and sb_alive and tun_up and active_tunnel in ("warp", *COMBO_TUNNEL_MODES))
         )
+    if "geo" in active_modules:
+        if active_tunnel in COMBO_TUNNEL_MODES:
+            service_states["geo"] = combo_up
+        else:
+            service_states["geo"] = (
+                    (not u_alive)
+                    and sb_alive
+                    and tun_up
+                    and active_tunnel == "geo"
+                    and GEO_OUTBOUNDS_FILE.exists()
+            )
 
     stopped = [m for m, alive in service_states.items() if not alive]
     return ServicesSnapshot(
@@ -408,11 +535,25 @@ def is_warp_fully_up() -> bool:
     return u_alive and sb_alive and tun_up
 
 
+def is_combo_running(state: dict | None = None) -> bool:
+    st = state if state is not None else load_state()
+    if get_active_tunnel(st) not in COMBO_TUNNEL_MODES:
+        return False
+    if not WARP_CONFIG_FILE.exists() or not GEO_OUTBOUNDS_FILE.exists():
+        return False
+    return is_warp_fully_up()
+
+
 def is_geo_running(state: dict | None = None) -> bool:
     st = state if state is not None else load_state()
-    if not GEO_OUTBOUNDS_FILE.exists() or get_active_tunnel(st) != "geo":
+    active_tunnel = get_active_tunnel(st)
+    if not GEO_OUTBOUNDS_FILE.exists():
         return False
     u_alive, sb_alive, tun_up = is_warp_running()
+    if active_tunnel in COMBO_TUNNEL_MODES:
+        return u_alive and sb_alive and tun_up
+    if active_tunnel != "geo":
+        return False
     return (not u_alive) and sb_alive and tun_up
 
 
@@ -494,7 +635,8 @@ def start_telegram_only() -> tuple[bool, str]:
 
 
 def _stop_tunnel_processes(clear_fakeip_db: bool = True) -> list[str]:
-    stopped = _stop_targets((_SB_BIN, _USQUE_BIN))
+    stopped = stop_watchdog_only(clear_status=True)
+    stopped.extend(_stop_targets((_SB_BIN, _USQUE_BIN)))
     if _wait_adapter_gone("kalitka-tun", timeout_sec=8.0):
         logger.debug("kalitka-tun removed cleanly.")
     else:
@@ -511,7 +653,7 @@ def _stop_tunnel_processes(clear_fakeip_db: bool = True) -> list[str]:
 
 
 def stop_warp_only(clear_fakeip_db: bool = True) -> list[str]:
-    """Stop sing-box + usque, wait for TUN removal, and flush FakeIP DNS cache."""
+    """Stop sing-box + usque + watchdog, wait for TUN removal, and flush FakeIP DNS cache."""
     logger.info("Stopping WARP (sing-box + usque)...")
     return _stop_tunnel_processes(clear_fakeip_db=clear_fakeip_db)
 
@@ -521,6 +663,12 @@ def stop_geo_only(clear_fakeip_db: bool = True) -> tuple[bool, str]:
     logger.info("Stopping Subscription (sing-box)...")
     _stop_tunnel_processes(clear_fakeip_db=clear_fakeip_db)
     return True, "Подписка остановлена (теперь можно безопасно включать сторонний VPN или WARP)."
+
+
+def stop_combo_only(clear_fakeip_db: bool = True) -> list[str]:
+    """Stop WARP + Subscription combo (watchdog + sing-box + usque) cleanly."""
+    logger.info("Stopping WARP+Subscription combo (watchdog + sing-box + usque)...")
+    return _stop_tunnel_processes(clear_fakeip_db=clear_fakeip_db)
 
 
 def _is_local_port_free(port: int) -> bool:
@@ -573,13 +721,13 @@ def restart_singbox_only(
         enabled_modules: list[str] | None = None,
         tunnel_mode: str | None = None,
 ) -> tuple[bool, str]:
-    """Restart ONLY sing-box (keeps usque, winws2/nfqws2, tg-ws-proxy and singbox_cache.db intact)."""
+    """Restart ONLY sing-box (keeps usque, winws2/nfqws2, tg-ws-proxy, watchdog and singbox_cache.db intact)."""
     if not SINGBOX_EXE.exists():
         return False, f"{_SB_BIN} не найден."
 
     state = load_state()
     modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
-    mode = tunnel_mode if tunnel_mode in ("warp", "geo") else (get_active_tunnel(state) or "warp")
+    mode = tunnel_mode if tunnel_mode in ("warp", "geo", *COMBO_TUNNEL_MODES) else (get_active_tunnel(state) or "warp")
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode=mode)
     _stop_targets((_SB_BIN,))
@@ -593,6 +741,8 @@ def restart_singbox_only(
     if up:
         if IS_LINUX:
             _configure_linux_tun_dns("kalitka-tun")
+        if mode in COMBO_TUNNEL_MODES and not is_watchdog_running():
+            start_watchdog_detached()
         logger.info("sing-box reloaded (%s); kalitka-tun Up in %.2fs", mode, elapsed)
         return True, f"sing-box перезапущен ({elapsed:.1f} с, FakeIP кэш сохранён)."
     if sb_proc.poll() is not None:
@@ -600,23 +750,14 @@ def restart_singbox_only(
     return False, "sing-box запущен, но kalitka-tun не стал Up за 25 сек. Проверьте singbox.log."
 
 
-def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Start WARP (usque -> sing-box) in detached background; stops Subscription if running."""
-    if not USQUE_EXE.exists():
-        return False, f"{_USQUE_BIN} не найден. Переустановите WARP или обновите компоненты."
-    if not SINGBOX_EXE.exists():
-        return False, f"{_SB_BIN} не найден. Переустановите WARP или обновите компоненты."
-    if not WARP_CONFIG_FILE.exists():
-        return False, "Не найден warp_config.json. Сначала выполните настройку WARP."
-
-    state = load_state()
-    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["warp"]) if m != "discord"]
-    if "warp" not in modules:
-        modules.append("warp")
-
-    if is_warp_fully_up() and get_active_tunnel(state) == "warp":
-        return True, "WARP (usque + sing-box TUN) уже запущен и работает."
-
+def _start_usque_and_singbox(
+        *,
+        state: dict,
+        modules: list[str],
+        tunnel_mode: str,
+) -> tuple[bool, str, int]:
+    """Shared launcher for WARP standalone and WARP+Subscription combo modes."""
+    stop_watchdog_only(clear_status=True)
     _stop_targets((_SB_BIN, _USQUE_BIN))
     if is_adapter_present("kalitka-tun"):
         logger.info("Waiting for stale kalitka-tun adapter to be released...")
@@ -633,16 +774,16 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
         warp_port = new_port
         state["warp_socks_port"] = warp_port
 
-    state["active_tunnel"] = "warp"
+    state["active_tunnel"] = tunnel_mode
     state["enabled_modules"] = modules
     save_state(state)
 
-    cfg_path = write_singbox_config(state, modules, tunnel_mode="warp")
+    cfg_path = write_singbox_config(state, modules, tunnel_mode=tunnel_mode)
     flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS",
                                                                   0)) if IS_WINDOWS else 0
 
     usque_cmd = [str(USQUE_EXE)] + build_usque_args(state, socks_port=warp_port)
-    logger.info("Starting WARP usque: %s", usque_cmd)
+    logger.info("Starting usque (%s): %s", tunnel_mode, usque_cmd)
     with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
         usque_proc = subprocess.Popen(
             usque_cmd,
@@ -658,11 +799,11 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
         rc = usque_proc.poll()
         _stop_targets((_USQUE_BIN,))
         if rc is not None:
-            return False, f"{_USQUE_BIN} завершился сразу (код {rc}) на порту {warp_port}. Проверьте {USQUE_LOG_FILE}."
-        return False, f"{_USQUE_BIN} не открыл локальный SOCKS5 порт {warp_port}. Проверьте {USQUE_LOG_FILE}."
+            return False, f"{_USQUE_BIN} завершился сразу (код {rc}) на порту {warp_port}. Проверьте {USQUE_LOG_FILE}.", warp_port
+        return False, f"{_USQUE_BIN} не открыл локальный SOCKS5 порт {warp_port}. Проверьте {USQUE_LOG_FILE}.", warp_port
 
     time.sleep(0.4)
-    logger.info("Starting WARP sing-box: %s", cfg_path)
+    logger.info("Starting sing-box (%s): %s", tunnel_mode, cfg_path)
     sb_proc = _spawn_singbox_detached(cfg_path)
 
     up, elapsed = _wait_adapter_up("kalitka-tun", timeout_sec=25.0)
@@ -670,15 +811,40 @@ def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str
         if IS_LINUX:
             _configure_linux_tun_dns("kalitka-tun")
         if usque_proc.poll() is not None:
-            return False, f"kalitka-tun поднялся, но {_USQUE_BIN} завершился (код {usque_proc.returncode}). Проверьте {USQUE_LOG_FILE}."
+            return False, f"kalitka-tun поднялся, но {_USQUE_BIN} завершился (код {usque_proc.returncode}). Проверьте {USQUE_LOG_FILE}.", warp_port
+        if tunnel_mode in COMBO_TUNNEL_MODES:
+            start_watchdog_detached()
         if is_autostart_installed():
             update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
-        logger.info("kalitka-tun came Up in %.2fs (WARP mode, usque port %d)", elapsed, warp_port)
-        return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({elapsed:.1f} с, порт {warp_port})."
+        logger.info("kalitka-tun came Up in %.2fs (mode=%s, usque port %d)", elapsed, tunnel_mode, warp_port)
+        return True, f"{elapsed:.1f} с", warp_port
 
     if sb_proc.poll() is not None:
-        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
-    return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log."
+        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log.", warp_port
+    return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log.", warp_port
+
+
+def start_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Start standalone WARP (usque -> sing-box) in detached background."""
+    if not USQUE_EXE.exists():
+        return False, f"{_USQUE_BIN} не найден. Переустановите WARP или обновите компоненты."
+    if not SINGBOX_EXE.exists():
+        return False, f"{_SB_BIN} не найден. Переустановите WARP или обновите компоненты."
+    if not WARP_CONFIG_FILE.exists():
+        return False, "Не найден warp_config.json. Сначала выполните настройку WARP."
+
+    state = load_state()
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or ["warp"]) if m != "discord"]
+    if "warp" not in modules:
+        modules.append("warp")
+
+    if is_warp_fully_up() and get_active_tunnel(state) == "warp":
+        return True, "WARP (usque + sing-box TUN) уже запущен и работает."
+
+    ok, detail, warp_port = _start_usque_and_singbox(state=state, modules=modules, tunnel_mode="warp")
+    if ok:
+        return True, f"WARP (usque + sing-box kalitka-tun) успешно запущен ({detail}, порт {warp_port})."
+    return False, detail
 
 
 def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
@@ -686,8 +852,51 @@ def restart_warp_only(enabled_modules: list[str] | None = None) -> tuple[bool, s
     return start_warp_only(enabled_modules)
 
 
+def start_combo_only(combo_mode: str, enabled_modules: list[str] | None = None) -> tuple[bool, str]:
+    """Start seamless WARP + Subscription combo (usque + sing-box + tunnel_watchdog)."""
+    if combo_mode not in COMBO_TUNNEL_MODES:
+        return False, f"Некорректный режим связки: {combo_mode}"
+    if not USQUE_EXE.exists():
+        return False, f"{_USQUE_BIN} не найден. Переустановите WARP или обновите компоненты."
+    if not SINGBOX_EXE.exists():
+        return False, f"{_SB_BIN} не найден. Обновите компоненты."
+    if not WARP_CONFIG_FILE.exists():
+        return False, "Не найден warp_config.json. Сначала настройте модуль WARP."
+    if not GEO_OUTBOUNDS_FILE.exists():
+        return False, "Не найдены серверы Подписки. Сначала настройте модуль Подписка."
+
+    state = load_state()
+    modules = [m for m in (enabled_modules or state.get("enabled_modules") or []) if m != "discord"]
+    for req in ("warp", "geo"):
+        if req not in modules:
+            modules.append(req)
+
+    if is_combo_running(state) and get_active_tunnel(state) == combo_mode:
+        if not is_watchdog_running():
+            start_watchdog_detached()
+        return True, "Связка WARP + Подписка уже запущена и работает."
+
+    ok, detail, warp_port = _start_usque_and_singbox(state=state, modules=modules, tunnel_mode=combo_mode)
+    if ok:
+        label = "WARP → Подписка" if combo_mode == "warp_geo" else "Подписка → WARP"
+        return True, f"Связка ({label}, режим Б) успешно запущена ({detail}, usque:{warp_port})."
+    return False, detail
+
+
+def restart_combo_only(
+        combo_mode: str | None = None,
+        enabled_modules: list[str] | None = None,
+) -> tuple[bool, str]:
+    state = load_state()
+    mode = combo_mode if combo_mode in COMBO_TUNNEL_MODES else get_active_tunnel(state)
+    if mode not in COMBO_TUNNEL_MODES:
+        mode = "warp_geo"
+    stop_combo_only(clear_fakeip_db=True)
+    return start_combo_only(mode, enabled_modules)
+
+
 def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]:
-    """Start standalone Subscription (sing-box only, no usque); stops WARP if running."""
+    """Start standalone Subscription (sing-box only, no usque); stops WARP/combo if running."""
     if not SINGBOX_EXE.exists():
         return False, f"{_SB_BIN} не найден. Переустановите Подписку или обновите компоненты."
     if not GEO_OUTBOUNDS_FILE.exists():
@@ -698,9 +907,10 @@ def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]
     if "geo" not in modules:
         modules.append("geo")
 
-    if is_geo_running(state):
+    if get_active_tunnel(state) == "geo" and is_geo_running(state):
         return True, "Подписка (sing-box kalitka-tun) уже запущена и работает."
 
+    stop_watchdog_only(clear_status=True)
     _stop_targets((_SB_BIN, _USQUE_BIN))
     if is_adapter_present("kalitka-tun"):
         logger.info("Waiting for stale kalitka-tun adapter to be released...")
@@ -739,7 +949,7 @@ def restart_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, st
     if "geo" not in modules:
         modules.append("geo")
 
-    if is_geo_running(state):
+    if get_active_tunnel(state) == "geo" and is_geo_running(state):
         ok, msg = restart_singbox_only(modules, tunnel_mode="geo")
         if is_autostart_installed():
             update_autostart_scripts_if_installed(discover_bundle_paths(), modules)
@@ -992,17 +1202,17 @@ def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enab
         tg_cmd = " ".join(shlex.quote(tok) for tok in [str(TG_PROXY_EXE), *tg_args])
         lines.append(f"nohup {tg_cmd} </dev/null >/dev/null 2>&1 &")
 
-    if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if tunnel in ("warp", *COMBO_TUNNEL_MODES) and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_args = build_usque_args(state)
         usque_cmd = " ".join(shlex.quote(tok) for tok in [str(USQUE_EXE), *usque_args])
         warp_port = int(state.get("warp_socks_port") or 1080)
         lines.extend([
             f"nohup {usque_cmd} </dev/null >{shlex.quote(str(USQUE_LOG_FILE))} 2>&1 &",
-            f"for _i in $(seq 1 20); do {shlex.quote(py_exe)} -c 'import socket,sys; s=socket.create_connection((\"127.0.0.1\", {warp_port}), 0.3); s.close()' >/dev/null 2>&1 && break; sleep 0.25; done",
+            f"for _i in $(seq 1 20); do {shlex.quote(py_exe)} -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {warp_port}), 0.3); s.close()' >/dev/null 2>&1 && break; sleep 0.25; done",
             "sleep 0.4",
         ])
         if SINGBOX_EXE.exists():
-            write_singbox_config(state, active, tunnel_mode="warp")
+            write_singbox_config(state, active, tunnel_mode=tunnel)
             sb_cmd = " ".join(shlex.quote(tok) for tok in [str(SINGBOX_EXE), "run", "-c", str(SINGBOX_CONFIG_FILE)])
             lines.extend([
                 f"nohup {sb_cmd} </dev/null >/dev/null 2>&1 &",
@@ -1013,6 +1223,9 @@ def _write_linux_autostart_scripts(bundle: BundlePaths | None, state: dict, enab
                 "    resolvectl flush-caches >/dev/null 2>&1 || true",
                 "fi",
             ])
+            if tunnel in COMBO_TUNNEL_MODES and WATCHDOG_SCRIPT.exists():
+                wd_cmd = " ".join(shlex.quote(tok) for tok in [py_exe, str(WATCHDOG_SCRIPT)])
+                lines.append(f"cd {shlex.quote(str(PROJECT_ROOT))} && nohup {wd_cmd} </dev/null >/dev/null 2>&1 &")
     elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
         write_singbox_config(state, active, tunnel_mode="geo")
         sb_cmd = " ".join(shlex.quote(tok) for tok in [str(SINGBOX_EXE), "run", "-c", str(SINGBOX_CONFIG_FILE)])
@@ -1050,6 +1263,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
 
     active = [m for m in enabled_modules if m != "discord"]
     tunnel = get_active_tunnel(state)
+    py_exe = str(Path(sys.executable).resolve())
     lines: list[str] = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$AppDir = {_ps_quote(str(APP_DIR))}',
@@ -1079,7 +1293,7 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
             'Start-Process -FilePath $tgExe -ArgumentList $tgArgStr -WindowStyle Hidden',
         ])
 
-    if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if tunnel in ("warp", *COMBO_TUNNEL_MODES) and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_args = build_usque_args(state)
         usque_arg_str = subprocess.list2cmdline(usque_args)
         usque_cmd_line = f'/s /c ""{USQUE_EXE}" {usque_arg_str} > "{USQUE_LOG_FILE}" 2>&1"'
@@ -1093,13 +1307,22 @@ def _write_autostart_scripts(bundle: BundlePaths | None, state: dict, enabled_mo
             'Start-Sleep -Milliseconds 500',
         ])
         if SINGBOX_EXE.exists():
-            write_singbox_config(state, active, tunnel_mode="warp")
+            write_singbox_config(state, active, tunnel_mode=tunnel)
             sb_arg_str = subprocess.list2cmdline(["run", "-c", str(SINGBOX_CONFIG_FILE)])
             lines.extend([
                 f'$sbExe = {_ps_quote(str(SINGBOX_EXE))}',
                 f'$sbArgStr = {_ps_quote(sb_arg_str)}',
                 'Start-Process -FilePath $sbExe -ArgumentList $sbArgStr -WindowStyle Hidden',
             ])
+            if tunnel in COMBO_TUNNEL_MODES and WATCHDOG_SCRIPT.exists():
+                wd_arg_str = subprocess.list2cmdline([str(WATCHDOG_SCRIPT)])
+                lines.extend([
+                    'Start-Sleep -Seconds 2',
+                    f'$wdPy = {_ps_quote(py_exe)}',
+                    f'$wdDir = {_ps_quote(str(PROJECT_ROOT))}',
+                    f'$wdArgs = {_ps_quote(wd_arg_str)}',
+                    'Start-Process -FilePath $wdPy -WorkingDirectory $wdDir -ArgumentList $wdArgs -WindowStyle Hidden',
+                ])
     elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
         write_singbox_config(state, active, tunnel_mode="geo")
         sb_arg_str = subprocess.list2cmdline(["run", "-c", str(SINGBOX_CONFIG_FILE)])
@@ -1127,7 +1350,7 @@ def update_autostart_scripts_if_installed(bundle: BundlePaths | None, enabled_mo
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
     tunnel = get_active_tunnel(state)
-    if tunnel in ("warp", "geo"):
+    if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
         write_singbox_config(state, active, tunnel_mode=tunnel)
     _write_autostart_scripts(bundle, state, active)
     return True
@@ -1138,7 +1361,7 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
     tunnel = get_active_tunnel(state)
-    if tunnel in ("warp", "geo"):
+    if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
         write_singbox_config(state, active, tunnel_mode=tunnel)
     _write_autostart_scripts(bundle, state, active)
 
@@ -1178,7 +1401,7 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
         if st_res.returncode != 0:
             err = (st_res.stderr or st_res.stdout).strip()
             return False, f"Автозапуск включён, но старт {LINUX_SERVICE_NAME} вернул ошибку: {err}"
-        if tunnel in ("warp", "geo"):
+        if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
             _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
             _configure_linux_tun_dns("kalitka-tun")
         return True, f"Автозапуск systemd '{LINUX_SERVICE_NAME}' установлен и запущен!"
@@ -1213,7 +1436,7 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
 
     stop_all_combine_processes()
     subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-    if tunnel in ("warp", "geo"):
+    if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
         _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
     else:
         time.sleep(2.0)
@@ -1221,14 +1444,16 @@ def install_combine_autostart(bundle: BundlePaths | None, enabled_modules: list[
 
 
 def start_combine_detached(bundle: BundlePaths | None, enabled_modules: list[str]) -> None:
-    """Start all active modules detached in background (only active_tunnel for WARP/Subscription)."""
+    """Start all active modules detached in background."""
     active = [m for m in enabled_modules if m != "discord"]
     tunnel = get_active_tunnel(load_state())
     if "youtube" in active:
         start_youtube_only(bundle)
     if "telegram" in active:
         start_telegram_only()
-    if tunnel == "warp":
+    if tunnel in COMBO_TUNNEL_MODES:
+        start_combo_only(tunnel, active)
+    elif tunnel == "warp":
         start_warp_only(active)
     elif tunnel == "geo":
         start_geo_only(active)
@@ -1243,19 +1468,19 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
 
     state = load_state()
     tunnel = get_active_tunnel(state)
-    if tunnel in ("warp", "geo"):
+    if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
         write_singbox_config(state, active, tunnel_mode=tunnel)
 
     if is_autostart_installed():
         _write_autostart_scripts(bundle, state, active)
         if IS_LINUX:
             subprocess.run(["systemctl", "restart", LINUX_SERVICE_NAME], capture_output=True, timeout=45)
-            if tunnel in ("warp", "geo"):
+            if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
                 _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
                 _configure_linux_tun_dns("kalitka-tun")
         else:
             subprocess.Popen(["wscript.exe", "//B", str(LAUNCH_VBS)])
-            if tunnel in ("warp", "geo"):
+            if tunnel in ("warp", "geo", *COMBO_TUNNEL_MODES):
                 _wait_adapter_up("kalitka-tun", timeout_sec=20.0)
             else:
                 time.sleep(2.5)
@@ -1270,7 +1495,7 @@ def restart_combine_in_background(bundle: BundlePaths | None, enabled_modules: l
 
 
 def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[str]) -> list[subprocess.Popen]:
-    """Start all active modules attached to the current session (only active_tunnel for WARP/Subscription)."""
+    """Start all active modules attached to the current session."""
     active = [m for m in enabled_modules if m != "discord"]
     state = load_state()
     tunnel = get_active_tunnel(state)
@@ -1291,9 +1516,9 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
         logger.info("Starting tg-ws-proxy: %s", tg_cmd)
         procs.append(subprocess.Popen(tg_cmd, creationflags=creationflags, start_new_session=IS_LINUX))
 
-    if tunnel == "warp" and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
+    if tunnel in ("warp", *COMBO_TUNNEL_MODES) and USQUE_EXE.exists() and WARP_CONFIG_FILE.exists():
         usque_cmd = [str(USQUE_EXE)] + build_usque_args(state)
-        logger.info("Starting usque: %s", usque_cmd)
+        logger.info("Starting usque (%s): %s", tunnel, usque_cmd)
         with USQUE_LOG_FILE.open("w", encoding="utf-8") as lf:
             usque_proc = subprocess.Popen(
                 usque_cmd,
@@ -1305,14 +1530,27 @@ def start_combine_foreground(bundle: BundlePaths | None, enabled_modules: list[s
         procs.append(usque_proc)
         if _wait_local_port(int(state.get("warp_socks_port") or 1080), timeout_sec=5.0, proc=usque_proc):
             if SINGBOX_EXE.exists():
-                cfg_path = write_singbox_config(state, active, tunnel_mode="warp")
+                cfg_path = write_singbox_config(state, active, tunnel_mode=tunnel)
                 sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]
-                logger.info("Starting WARP sing-box: %s", sb_cmd)
+                logger.info("Starting sing-box (%s): %s", tunnel, sb_cmd)
                 procs.append(subprocess.Popen(sb_cmd, creationflags=creationflags, start_new_session=IS_LINUX))
                 if IS_LINUX:
                     up, _ = _wait_adapter_up("kalitka-tun", timeout_sec=15.0)
                     if up:
                         _configure_linux_tun_dns("kalitka-tun")
+                if tunnel in COMBO_TUNNEL_MODES and WATCHDOG_SCRIPT.exists():
+                    time.sleep(1.0)
+                    wd_cmd = [str(Path(sys.executable).resolve()), str(WATCHDOG_SCRIPT)]
+                    procs.append(
+                        subprocess.Popen(
+                            wd_cmd,
+                            cwd=str(PROJECT_ROOT),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=creationflags,
+                            start_new_session=IS_LINUX,
+                        )
+                    )
     elif tunnel == "geo" and SINGBOX_EXE.exists() and GEO_OUTBOUNDS_FILE.exists():
         cfg_path = write_singbox_config(state, active, tunnel_mode="geo")
         sb_cmd = [str(SINGBOX_EXE), "run", "-c", str(cfg_path)]

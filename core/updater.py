@@ -424,9 +424,9 @@ def sync_runtime_configs() -> tuple[bool, str]:
     ensure_app_dirs()
     state = load_state()
 
-    _sync_single_file(LOCAL_DOMAINS_YOUTUBE, RUNTIME_DOMAINS_YOUTUBE)
-    _sync_single_file(LOCAL_DOMAINS_DISCORD, RUNTIME_DOMAINS_DISCORD)
-    # Preserve user edits in RUNTIME_DOMAINS_WARP; safely append new defaults to RUNTIME_DOMAINS_GEO
+    # Preserve user edits across updates in all domain lists (non-destructive merge for defaults)
+    _merge_missing_domains(LOCAL_DOMAINS_YOUTUBE, RUNTIME_DOMAINS_YOUTUBE)
+    _merge_missing_domains(LOCAL_DOMAINS_DISCORD, RUNTIME_DOMAINS_DISCORD)
     _sync_single_file(LOCAL_DOMAINS_WARP, RUNTIME_DOMAINS_WARP, copy_if_missing=True)
     _merge_missing_domains(LOCAL_DOMAINS_GEO, RUNTIME_DOMAINS_GEO)
     _sync_single_file(LOCAL_GEOSITE_WARP, RUNTIME_GEOSITE_WARP)
@@ -455,7 +455,7 @@ def sync_runtime_configs() -> tuple[bool, str]:
                     continue
                 r = client.get(f"{remote_base}/{fname}")
                 if r.status_code == 200 and r.text.strip():
-                    if target == RUNTIME_DOMAINS_GEO:
+                    if target in (RUNTIME_DOMAINS_YOUTUBE, RUNTIME_DOMAINS_DISCORD, RUNTIME_DOMAINS_GEO):
                         _merge_missing_domain_text(r.text, target)
                     else:
                         target.write_text(r.text, encoding="utf-8")

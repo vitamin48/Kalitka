@@ -86,7 +86,10 @@ def _write_temp_config(
         cfg_path: Path,
 ) -> list[GeoNodeResult]:
     inbounds: list[dict[str, Any]] = []
-    outbounds: list[dict[str, Any]] = [{"type": "direct", "tag": "direct"}]
+    direct_ob: dict[str, Any] = {"type": "direct", "tag": "direct"}
+    if bind_interface:
+        direct_ob["bind_interface"] = bind_interface
+    outbounds: list[dict[str, Any]] = [direct_ob]
     rules: list[dict[str, Any]] = []
     mapped: list[GeoNodeResult] = []
 
@@ -109,12 +112,21 @@ def _write_temp_config(
         item.port = port
         mapped.append(item)
 
+    dns_direct: dict[str, Any] = {
+        "type": "https",
+        "tag": "dns-direct",
+        "server": "8.8.8.8",
+        "server_port": 443,
+        "path": "/dns-query",
+    }
+    # Bind temporary DNS lookups to the physical interface so probes do not loop through kalitka-tun
+    if bind_interface:
+        dns_direct["detour"] = "direct"
+
     cfg = {
         "log": {"level": "error"},
         "dns": {
-            "servers": [
-                {"type": "https", "tag": "dns-direct", "server": "8.8.8.8", "server_port": 443, "path": "/dns-query"}
-            ],
+            "servers": [dns_direct],
             "final": "dns-direct",
             "strategy": "ipv4_only",
         },
@@ -159,8 +171,8 @@ def _check_and_prune_temp_nodes(
             return mapped, dropped
 
         err = (res.stderr or res.stdout).strip()
-        if use_bind and "bind_interface" in err.lower():
-            logger.warning("bind_interface rejected by sing-box check; retrying without it: %s", err)
+        if use_bind and ("bind_interface" in err.lower() or "detour" in err.lower()):
+            logger.warning("bind_interface/detour rejected by sing-box check; retrying without it: %s", err)
             use_bind = None
             continue
 

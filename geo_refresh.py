@@ -12,6 +12,7 @@ import psutil
 from bench.geo_picker import run_geo_picker
 from config.settings import (
     APP_DIR,
+    COMBO_TUNNEL_MODES,
     GEO_LOCK_FILE,
     GEO_LOG_FILE,
     GEO_OUTBOUNDS_FILE,
@@ -28,6 +29,7 @@ FAILURE_BACKOFF_SEC = 900.0  # 15 min backoff after a failed refresh attempt
 STALE_LOCK_SEC = 900.0
 MIN_SINGBOX_UPTIME_SEC = 45.0
 _LAST_FAIL_FILE = APP_DIR / "geo_last_fail.ts"
+_GEO_CAPABLE_TUNNELS = ("geo", *COMBO_TUNNEL_MODES)
 
 
 def _setup_geo_logger() -> logging.Logger:
@@ -144,8 +146,9 @@ def main() -> int:
         modules = [m for m in (state.get("enabled_modules") or []) if m != "discord"]
         if "geo" not in modules:
             return 0
-        if not force and get_active_tunnel(state) != "geo":
-            logger.info("Active tunnel is not 'geo'; skipping background refresh.")
+        active_tunnel = get_active_tunnel(state)
+        if not force and active_tunnel not in _GEO_CAPABLE_TUNNELS:
+            logger.info("Active tunnel '%s' does not use Subscription; skipping background refresh.", active_tunnel)
             return 0
 
         sub_url = str(state.get("geo_sub_url") or "").strip()
@@ -181,9 +184,14 @@ def main() -> int:
         if not reason:
             return 0
 
-        geo_mode = str(state.get("geo_mode") or "smart")
-        check_ai = geo_mode in ("smart", "geo_only")
-        logger.info("Starting subscription refresh (mode=%s, check_ai=%s): %s", geo_mode, check_ai, reason)
+        is_combo = active_tunnel in COMBO_TUNNEL_MODES
+        # Combo modes always use Smart Routing (Б) and require AI/geoblock node verification
+        geo_mode = "smart" if is_combo else str(state.get("geo_mode") or "smart")
+        check_ai = True if is_combo else (geo_mode in ("smart", "geo_only"))
+        logger.info(
+            "Starting subscription refresh (tunnel=%s, mode=%s, check_ai=%s): %s",
+            active_tunnel or "geo", geo_mode, check_ai, reason,
+        )
 
         if geo_mode in ("smart", "geo_only"):
             _, rs_warns = download_geo_rulesets(force=False, console=None)
@@ -217,11 +225,15 @@ def main() -> int:
         if "geo" not in fresh_mods:
             logger.info("geo disabled while refresh was running; skipping reload.")
             return 0
-        if not force and get_active_tunnel(fresh_state) != "geo":
-            logger.info("Active tunnel switched away from 'geo' while refresh was running; skipping reload.")
+        fresh_tunnel = get_active_tunnel(fresh_state)
+        if not force and fresh_tunnel not in _GEO_CAPABLE_TUNNELS:
+            logger.info(
+                "Active tunnel switched away from Subscription ('%s') while refresh was running; skipping reload.",
+                fresh_tunnel)
             return 0
 
-        cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode="geo")
+        target_mode = fresh_tunnel if fresh_tunnel in _GEO_CAPABLE_TUNNELS else "geo"
+        cfg_path = write_singbox_config(fresh_state, fresh_mods, tunnel_mode=target_mode)
         v_ok, v_msg = validate_singbox_config(cfg_path)
         if not v_ok:
             _mark_failure()
@@ -229,8 +241,8 @@ def main() -> int:
             return 1
 
         if get_combine_status().get(sb_key):
-            r_ok, r_msg = restart_singbox_only(fresh_mods, tunnel_mode="geo")
-            logger.info("sing-box reload result: ok=%s msg=%s", r_ok, r_msg)
+            r_ok, r_msg = restart_singbox_only(fresh_mods, tunnel_mode=target_mode)
+            logger.info("sing-box reload result (%s): ok=%s msg=%s", target_mode, r_ok, r_msg)
         else:
             logger.info("sing-box is not currently running; config updated for next start.")
         return 0

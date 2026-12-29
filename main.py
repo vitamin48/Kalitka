@@ -5,6 +5,7 @@ import sys
 from rich.panel import Panel
 
 from config.settings import (
+    COMBO_TUNNEL_MODES,
     is_admin,
     load_state,
     relaunch_as_admin,
@@ -23,6 +24,7 @@ from ui.shared import (
     GEO_MODE_SHORT,
     SERVICE_DISPLAY_NAMES,
     console,
+    format_combo_status_summary,
     format_service_status_markup,
     get_active_modules,
     get_service_status,
@@ -99,18 +101,21 @@ def main() -> int:
         st = load_state()
         modules = get_active_modules(st)
         snap = get_services_snapshot(modules, state=st)
+        active_tunnel = get_active_tunnel(st)
 
         status_badges = [
             f"{SERVICE_DISPLAY_NAMES[mid]}: {format_service_status_markup(get_service_status(mid, st, snap))}"
             for mid in ALL_SERVICE_IDS
         ]
-        geo_note = ""
-        if get_active_tunnel(st) == "geo" and snap.service_states.get("geo"):
+        extra_note = ""
+        if active_tunnel in COMBO_TUNNEL_MODES:
+            extra_note = f" | Связка: {format_combo_status_summary(st, snap)}"
+        elif active_tunnel == "geo" and snap.service_states.get("geo"):
             gm = str(st.get("geo_mode") or "smart")
-            geo_note = f" | Режим: [cyan]{GEO_MODE_SHORT.get(gm, gm)}[/cyan]"
+            extra_note = f" | Режим: [cyan]{GEO_MODE_SHORT.get(gm, gm)}[/cyan]"
         subtitle = (
                 " | ".join(status_badges)
-                + f"\nАвтозапуск: {'[green]Да[/green]' if snap.autostart_installed else '[dim]Нет[/dim]'}{geo_note}"
+                + f"\nАвтозапуск: {'[green]Да[/green]' if snap.autostart_installed else '[dim]Нет[/dim]'}{extra_note}"
         )
 
         mode = select_menu(

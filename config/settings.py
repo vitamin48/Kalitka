@@ -21,6 +21,9 @@ SERVICE_DESCRIPTION = "YouTube & Discord DPI bypass powered by bol-van/zapret2"
 AUTOSTART_TASK_NAME = "KalitkaCombine"
 GEO_TASK_NAME = "KalitkaGeoUpdater"
 
+COMBO_TUNNEL_MODES: tuple[str, ...] = ("warp_geo", "geo_warp")
+ALL_TUNNEL_MODES: tuple[str, ...] = ("warp", "geo", "warp_geo", "geo_warp")
+
 BUNDLE_REPO = "bol-van/zapret-win-bundle"
 BUNDLE_COMMIT_API = f"https://api.github.com/repos/{BUNDLE_REPO}/commits/master"
 BUNDLE_ZIP_URL = f"https://github.com/{BUNDLE_REPO}/archive/refs/heads/master.zip"
@@ -76,6 +79,7 @@ TG_PROXY_LOG_FILE = LOGS_DIR / "tg_proxy.log"
 USQUE_LOG_FILE = LOGS_DIR / "usque.log"
 SINGBOX_LOG_FILE = LOGS_DIR / "singbox.log"
 GEO_LOG_FILE = LOGS_DIR / "geo_updater.log"
+WATCHDOG_LOG_FILE = LOGS_DIR / "watchdog.log"
 
 STATE_FILE = APP_DIR / "state.json"
 UPDATE_CACHE_FILE = APP_DIR / "update_cache.json"
@@ -84,6 +88,8 @@ SINGBOX_CONFIG_FILE = APP_DIR / "singbox_config.json"
 SINGBOX_CACHE_DB = APP_DIR / "singbox_cache.db"
 GEO_OUTBOUNDS_FILE = APP_DIR / "geo_outbounds.json"
 GEO_LOCK_FILE = APP_DIR / "geo_refresh.lock"
+WATCHDOG_PID_FILE = APP_DIR / "watchdog.pid"
+TUNNEL_STATUS_FILE = APP_DIR / "tunnel_status.json"
 BG_RUNNER_PS1 = APP_DIR / "bg-runner.ps1"
 LAUNCH_VBS = APP_DIR / "launch-hidden.vbs"
 GEO_BG_RUNNER_PS1 = APP_DIR / "geo-runner.ps1"
@@ -108,7 +114,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "remote_config_base_url": "",
     # Selected combine modules: youtube, discord, telegram, warp, geo (all unchecked by default)
     "enabled_modules": [],
-    # Mutually exclusive tunnel using kalitka-tun: "" | "warp" | "geo"
+    # Tunnel mode using kalitka-tun: "" | "warp" | "geo" | "warp_geo" | "geo_warp"
     "active_tunnel": "",
     # YouTube (Zapret2)
     "selected_strategy_id": "",
@@ -127,7 +133,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "tg_secret": "",
     "tg_cf_domains": [],
     "tg_use_cf_priority": False,
-    # Cloudflare WARP (usque + sing-box, mutually exclusive with Subscription)
+    # Cloudflare WARP (usque + sing-box, standalone or combo with Subscription)
     "warp_socks_port": 1080,
     "warp_sni": "avito.ru",
     "warp_http2": False,
@@ -135,8 +141,9 @@ DEFAULT_STATE: dict[str, Any] = {
     "warp_speed_mbps": 0.0,
     "warp_top_snis": [],
     "warp_geosites": ["russia_inside"],
-    # Subscription (standalone sing-box, mutually exclusive with WARP)
+    # Subscription (standalone sing-box or combo with WARP)
     # geo_mode: "full" (all traffic) | "smart" (RU+unblocked direct, RKN+geoblock VPN) | "geo_only" (only geoblock)
+    # In combo modes ("warp_geo", "geo_warp") routing is always "smart" without mutating saved geo_mode.
     "geo_mode": "smart",
     "geo_last_checked_ai": True,
     "geo_sub_url": "",

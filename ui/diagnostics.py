@@ -6,7 +6,7 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 
 from bench.tester import YouTubeDeepTester
-from config.settings import GEO_OUTBOUNDS_FILE, USQUE_LOG_FILE, WARP_CONFIG_FILE, load_state
+from config.settings import COMBO_TUNNEL_MODES, GEO_OUTBOUNDS_FILE, USQUE_LOG_FILE, WARP_CONFIG_FILE, load_state
 from core.dns_helper import diagnose_youtube_dns
 from core.orchestrator import (
     get_active_tunnel,
@@ -14,11 +14,13 @@ from core.orchestrator import (
     is_adapter_up,
     is_any_combine_running,
     is_autostart_installed,
+    is_combo_running,
     is_geo_running,
     is_geo_updater_installed,
     is_telegram_proxy_running,
     is_warp_fully_up,
     is_warp_running,
+    is_watchdog_running,
     is_youtube_running,
 )
 from core.platform_utils import IS_LINUX, IS_WINDOWS
@@ -29,6 +31,7 @@ from core.ui_widgets import confirm_menu, pause_enter, select_menu
 from geo_refresh import get_geo_clash_alive_status
 from modules.telegram import get_tg_proxy_link
 from modules.warp import check_warp_via_socks
+from tunnel_watchdog import read_tunnel_status
 from ui.shared import (
     ALL_SERVICE_IDS,
     CHANNEL_DIRECT_TG_URI,
@@ -37,7 +40,9 @@ from ui.shared import (
     CHANNEL_URL,
     GEO_MODE_SHORT,
     SERVICE_DISPLAY_NAMES,
+    TUNNEL_MODE_SHORT,
     console,
+    format_combo_status_summary,
     format_service_status_markup,
     get_active_modules,
     get_service_status,
@@ -137,10 +142,11 @@ def handle_create_diagnostic_report() -> None:
 
 
 def run_startup_warp_check() -> None:
-    """Read-only WARP health check on startup: warns without auto-restarting."""
+    """Read-only WARP/combo health check on startup: warns without auto-restarting."""
     state = load_state()
     modules = get_active_modules(state)
-    if get_active_tunnel(state) != "warp":
+    tunnel = get_active_tunnel(state)
+    if tunnel not in ("warp", *COMBO_TUNNEL_MODES):
         return
     if "warp" not in modules or not WARP_CONFIG_FILE.exists():
         return
@@ -151,6 +157,12 @@ def run_startup_warp_check() -> None:
     warp_port = int(state.get("warp_socks_port") or 1080)
 
     if u_alive and sb_alive and tun_up:
+        if tunnel in COMBO_TUNNEL_MODES:
+            console.print(
+                f"[green][OK] Автопроверка связки ({TUNNEL_MODE_SHORT.get(tunnel, tunnel)}):[/green] "
+                f"{format_combo_status_summary(state)}"
+            )
+            return
         warp_ok, colo, loc, _ = check_warp_via_socks(warp_port, measure_speed=False)
         if warp_ok:
             console.print(
@@ -160,7 +172,7 @@ def run_startup_warp_check() -> None:
     console.print(
         "\n[bold yellow][!] Обнаружен сбой WARP или маршрутов TUN (возможно, включался сторонний VPN).[/bold yellow]")
     console.print(
-        "[dim]Вы можете включить или перезапустить WARP в пункте «Управление сервисами» в Главном меню.[/dim]")
+        "[dim]Вы можете включить или перезапустить WARP/связку в пункте «Управление сервисами» в Главном меню.[/dim]")
 
 
 def _run_readonly_diagnostics() -> None:
@@ -179,6 +191,7 @@ def _run_readonly_diagnostics() -> None:
         for mid in ALL_SERVICE_IDS
     ]
     console.print("  Сервисы                   : " + " | ".join(status_summary))
+    console.print(f"  Режим туннеля             : [cyan]{TUNNEL_MODE_SHORT.get(active_tunnel, 'не задан')}[/cyan]")
     console.print(
         f"  Автозапуск                : {'[green]УСТАНОВЛЕН[/green]' if is_autostart_installed() else '[dim]НЕТ[/dim]'}")
     if "geo" in modules:
@@ -187,6 +200,10 @@ def _run_readonly_diagnostics() -> None:
     for bname, pids in running.items():
         console.print(f"  Процесс {bname:<16}: " + (
             f"[green]РАБОТАЕТ (PID {pids})[/green]" if pids else "[dim]остановлен[/dim]"))
+    if active_tunnel in COMBO_TUNNEL_MODES:
+        wd_ok = is_watchdog_running()
+        console.print(
+            f"  Watchdog связки           : {'[green]РАБОТАЕТ[/green]' if wd_ok else '[red]ОСТАНОВЛЕН[/red]'}")
 
     sec = get_security_status()
     if IS_WINDOWS:
@@ -246,7 +263,35 @@ def _run_readonly_diagnostics() -> None:
         if not alive:
             any_failed = True
 
-    if "warp" in modules and active_tunnel == "warp":
+    if active_tunnel in COMBO_TUNNEL_MODES:
+        ts = read_tunnel_status()
+        console.print(f"  [dim]Связка (режим Б):[/dim] {format_combo_status_summary(state)}")
+        if ts.get("last_switch_reason"):
+            console.print(f"  [dim]Последнее переключение: {ts.get('last_switch_reason')}[/dim]")
+        if ts.get("geo_active_node"):
+            console.print(f"  [dim]Активный узел Подписки: {ts.get('geo_active_node')}[/dim]")
+        if not is_combo_running(state):
+            console.print("  [yellow][STOP][/yellow] Связка сейчас не запущена.")
+            any_failed = True
+        else:
+            if not is_watchdog_running():
+                any_failed = True
+            wport = int(state.get("warp_socks_port") or 1080)
+            wok, colo, loc, mbps = check_warp_via_socks(wport, measure_speed=True)
+            if wok:
+                console.print(
+                    f"  [green][OK][/green] WARP SOCKS5 (127.0.0.1:{wport}): colo={colo} loc={loc} | {mbps:.2f} Мбит/с")
+            else:
+                console.print(f"  [yellow][!][/yellow] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
+            api_ok, alive, tested = get_geo_clash_alive_status(state)
+            if api_ok and tested > 0:
+                color = "green" if alive > 0 else "yellow"
+                console.print(
+                    f"  [{color}][{'OK' if alive > 0 else '!'}][/{color}] Серверы Подписки: живых {alive} из {tested}")
+            if not wok and (not api_ok or (tested > 0 and alive == 0)):
+                any_failed = True
+
+    elif "warp" in modules and active_tunnel == "warp":
         wport = int(state.get("warp_socks_port") or 1080)
         cur_sni = str(state.get("warp_sni") or "?")
         top3 = list(state.get("warp_top_snis") or [])
@@ -275,7 +320,7 @@ def _run_readonly_diagnostics() -> None:
         tot_cnt = int(state.get("geo_last_total_count") or 0)
         last_ts = float(state.get("geo_last_updated") or 0.0)
         last_str = datetime.fromtimestamp(last_ts).strftime("%d.%m %H:%M") if last_ts > 0 else "никогда"
-        cur_mode = str(state.get("geo_mode") or "smart")
+        cur_mode = "smart" if active_tunnel in COMBO_TUNNEL_MODES else str(state.get("geo_mode") or "smart")
         ai_tag = "да" if bool(state.get("geo_last_checked_ai", False)) else "нет"
         if not GEO_OUTBOUNDS_FILE.exists() or ok_cnt == 0:
             console.print("  [yellow][!][/yellow] Подписка: серверы ещё не отобраны.")
