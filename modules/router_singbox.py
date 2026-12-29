@@ -602,6 +602,8 @@ def _build_combo_config(
     if geo_tags:
         tunnel_order = ["warp-out", "geo-out"] if combo_mode == "warp_geo" else ["geo-out", "warp-out"]
         urltest_interval = "1h" if combo_mode == "warp_geo" else "10m"
+        # sing-box requires urltest interval <= idle_timeout
+        urltest_idle_timeout = "2h" if combo_mode == "warp_geo" else "30m"
         outbounds.append({
             "type": "urltest",
             "tag": "geo-out",
@@ -609,7 +611,7 @@ def _build_combo_config(
             "url": "https://www.gstatic.com/generate_204",
             "interval": urltest_interval,
             "tolerance": 500,
-            "idle_timeout": "30m",
+            "idle_timeout": urltest_idle_timeout,
         })
         outbounds.append({
             "type": "selector",

@@ -53,7 +53,7 @@ from core.linux_firewall import (
 from core.platform_utils import IS_LINUX, IS_WINDOWS
 from core.updater import BundlePaths, discover_bundle_paths
 from modules.discord import build_discord_raw_args
-from modules.router_singbox import write_singbox_config
+from modules.router_singbox import validate_singbox_config, write_singbox_config
 from modules.telegram import build_tg_proxy_args, check_tg_proxy_alive, ensure_tg_proxy_running
 from modules.warp import build_usque_args, get_free_warp_port
 from modules.youtube import build_youtube_raw_args
@@ -717,6 +717,16 @@ def _spawn_singbox_detached(cfg_path: Path) -> subprocess.Popen:
     return subprocess.Popen(sb_cmd, creationflags=flags, close_fds=True)
 
 
+def _diagnose_singbox_exit(cfg_path: Path, returncode: int | None) -> str:
+    """Log exit code and sing-box check output when sing-box fails before opening its log file."""
+    v_ok, v_msg = validate_singbox_config(cfg_path)
+    if not v_ok:
+        logger.error("sing-box exited (rc=%s); config validation failed: %s", returncode, v_msg)
+        return f"{_SB_BIN} завершился с кодом {returncode}: {v_msg}"
+    logger.error("sing-box exited immediately (rc=%s); check singbox.log", returncode)
+    return f"{_SB_BIN} завершился с кодом {returncode}. Проверьте лог singbox.log."
+
+
 def restart_singbox_only(
         enabled_modules: list[str] | None = None,
         tunnel_mode: str | None = None,
@@ -730,6 +740,11 @@ def restart_singbox_only(
     mode = tunnel_mode if tunnel_mode in ("warp", "geo", *COMBO_TUNNEL_MODES) else (get_active_tunnel(state) or "warp")
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode=mode)
+    v_ok, v_msg = validate_singbox_config(cfg_path)
+    if not v_ok:
+        logger.error("Refusing to reload sing-box (%s): invalid config: %s", mode, v_msg)
+        return False, f"Ошибка конфигурации sing-box: {v_msg}"
+
     _stop_targets((_SB_BIN,))
     if is_adapter_present("kalitka-tun"):
         _wait_adapter_gone("kalitka-tun", timeout_sec=8.0)
@@ -746,7 +761,8 @@ def restart_singbox_only(
         logger.info("sing-box reloaded (%s); kalitka-tun Up in %.2fs", mode, elapsed)
         return True, f"sing-box перезапущен ({elapsed:.1f} с, FakeIP кэш сохранён)."
     if sb_proc.poll() is not None:
-        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте singbox.log."
+        return False, _diagnose_singbox_exit(cfg_path, sb_proc.returncode)
+    logger.warning("sing-box reloaded (%s), but kalitka-tun did not become Up within 25s", mode)
     return False, "sing-box запущен, но kalitka-tun не стал Up за 25 сек. Проверьте singbox.log."
 
 
@@ -779,6 +795,11 @@ def _start_usque_and_singbox(
     save_state(state)
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode=tunnel_mode)
+    v_ok, v_msg = validate_singbox_config(cfg_path)
+    if not v_ok:
+        logger.error("Generated sing-box config (%s) failed check: %s", tunnel_mode, v_msg)
+        return False, f"Ошибка конфигурации sing-box: {v_msg}", warp_port
+
     flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS",
                                                                   0)) if IS_WINDOWS else 0
 
@@ -820,7 +841,8 @@ def _start_usque_and_singbox(
         return True, f"{elapsed:.1f} с", warp_port
 
     if sb_proc.poll() is not None:
-        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log.", warp_port
+        return False, _diagnose_singbox_exit(cfg_path, sb_proc.returncode), warp_port
+    logger.warning("sing-box started (%s), but kalitka-tun did not become Up within 25s", tunnel_mode)
     return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log.", warp_port
 
 
@@ -922,6 +944,11 @@ def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]
     save_state(state)
 
     cfg_path = write_singbox_config(state, modules, tunnel_mode="geo")
+    v_ok, v_msg = validate_singbox_config(cfg_path)
+    if not v_ok:
+        logger.error("Generated sing-box config (geo) failed check: %s", v_msg)
+        return False, f"Ошибка конфигурации sing-box: {v_msg}"
+
     logger.info("Starting standalone Subscription sing-box: %s", cfg_path)
     sb_proc = _spawn_singbox_detached(cfg_path)
 
@@ -935,7 +962,8 @@ def start_geo_only(enabled_modules: list[str] | None = None) -> tuple[bool, str]
         return True, f"Подписка (sing-box kalitka-tun) успешно запущена ({elapsed:.1f} с)."
 
     if sb_proc.poll() is not None:
-        return False, f"{_SB_BIN} завершился с кодом {sb_proc.returncode}. Проверьте лог singbox.log."
+        return False, _diagnose_singbox_exit(cfg_path, sb_proc.returncode)
+    logger.warning("sing-box started (geo), but kalitka-tun did not become Up within 25s")
     return False, "sing-box запущен, но интерфейс kalitka-tun не появился/не стал Up за 25 сек. Проверьте лог singbox.log."
 
 
