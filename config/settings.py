@@ -259,13 +259,29 @@ def save_state(state: dict[str, Any]) -> None:
                 pass
         raise
 
-    log_copy = dict(merged)
-    for secret_key in ("tg_secret", "geo_clash_api_secret", "geo_sub_url"):
-        if log_copy.get(secret_key):
-            log_copy[secret_key] = "<REDACTED>"
-    if log_copy.get("geo_manual_links"):
-        log_copy["geo_manual_links"] = f"<REDACTED:{len(log_copy['geo_manual_links'])}>"
-    logging.getLogger(__name__).debug("Saved state.json: %s", log_copy)
+    summary = {
+        "modules": merged.get("enabled_modules"),
+        "tunnel": merged.get("active_tunnel"),
+        "yt_id": merged.get("selected_strategy_id"),
+        "yt_top": f"<{len(merged.get('youtube_top_strategies') or [])}>",
+        "yt_args": (
+            f"tcp={len(merged.get('custom_tcp_args') or [])},"
+            f"udp={len(merged.get('custom_udp_args') or [])},"
+            f"raw={len(merged.get('custom_raw_args') or [])}"
+        ),
+        "tg_port": merged.get("tg_port"),
+        "tg_secret": "<REDACTED>" if merged.get("tg_secret") else "",
+        "warp_sni": merged.get("warp_sni"),
+        "warp_h2": merged.get("warp_http2"),
+        "warp_top": f"<{len(merged.get('warp_top_snis') or [])}>",
+        "geo_mode": merged.get("geo_mode"),
+        "geo_nodes": f"{merged.get('geo_last_ok_count')}/{merged.get('geo_last_total_count')}",
+        "geo_ai_chk": merged.get("geo_last_checked_ai"),
+        "geo_url": "<REDACTED>" if merged.get("geo_sub_url") else "",
+        "geo_manual": f"<REDACTED:{len(merged['geo_manual_links'])}>" if merged.get("geo_manual_links") else 0,
+        "clash_secret": "<REDACTED>" if merged.get("geo_clash_api_secret") else "",
+    }
+    logging.getLogger(__name__).debug("Saved state.json: %s", summary)
 
 
 def is_admin() -> bool:

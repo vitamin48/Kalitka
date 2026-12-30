@@ -40,6 +40,15 @@ from tunnel_watchdog import is_watchdog_running, read_tunnel_status
 logger = logging.getLogger(__name__)
 
 MAX_TOTAL_RAW_BYTES = 20 * 1024 * 1024  # 20 MB uncompressed cap
+DIGEST_MAX_PATTERNS_PER_FILE = 25
+DIGEST_TAIL_LINES = 15
+DIGEST_KEY_TAIL_LOGS = {
+    "logs/kalitka.log",
+    "logs/singbox.log",
+    "logs/usque.log",
+    "logs/watchdog.log",
+    "logs/tg_proxy.log",
+}
 TG_CLIENT_PROCESS_NAMES = {
     "telegram.exe",
     "ayugram.exe",
@@ -56,6 +65,23 @@ _ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-
 _SINGBOX_TS_RE = re.compile(r"^([+-]\d{2})(\d{2})\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _STD_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _SLASH_TS_RE = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
+
+_LEADING_TS_STRIP_RE = re.compile(
+    r"^(?:"
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\s*"
+    r"|[+-]\d{4}\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s*"
+    r"|\d{4}[-/]\d{2}[-/]\d{2} \d{2}:\d{2}:\d{2}(?:\s+[A-Z]{2,5})?\s*"
+    r")"
+)
+_DIGEST_ISSUE_RE = re.compile(
+    r"(?i)\b(?:ERROR|FATAL|CRITICAL|WARN(?:ING)?|Traceback|Exception|FAIL(?:ED)?|"
+    r"i/o timeout|timed?\s*out|unreachable|refused|reset|WinError|errno|rc\s*=)"
+)
+_SINGBOX_CONN_ID_RE = re.compile(r"\[\d+\s+\d+(?:\.\d+)?(?:ms|s|m)\]")
+_LOOPBACK_EPHEMERAL_RE = re.compile(r"(127\.0\.0\.1:)(\d{4,5})\b")
+_PID_NUM_RE = re.compile(r"\b(PID[=:\s]+)\d+\b", re.IGNORECASE)
+_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?(ms|s)\b")
+_KEEP_PORTS = {"1080", "1443", "9090"}
 
 _GENERIC_USER_WORDS = {
     "user",
@@ -334,6 +360,125 @@ def _filter_log_since(path: Path, cutoff_utc: datetime, hours: float, max_bytes:
     return (header + "".join(kept_lines)).encode("utf-8")
 
 
+def _extract_raw_timestamp(line: str) -> str:
+    m = _LEADING_TS_STRIP_RE.match(line)
+    if m:
+        return m.group(0).strip()
+    return ""
+
+
+def _replace_ephemeral_port(match: re.Match[str]) -> str:
+    prefix, port = match.group(1), match.group(2)
+    return f"{prefix}{port}" if port in _KEEP_PORTS else f"{prefix}<PORT>"
+
+
+def _normalize_digest_line(line: str) -> str:
+    """Normalize volatile fields (timestamps, conn IDs, ephemeral ports, timings) for deduplication."""
+    norm = _LEADING_TS_STRIP_RE.sub("", line).strip()
+    norm = _SINGBOX_CONN_ID_RE.sub("[<CONN> <T>]", norm)
+    norm = _LOOPBACK_EPHEMERAL_RE.sub(_replace_ephemeral_port, norm)
+    norm = _PID_NUM_RE.sub(r"\1<N>", norm)
+    norm = _DURATION_RE.sub(r"<N>\1", norm)
+    if len(norm) > 260:
+        norm = norm[:260] + "..."
+    return norm
+
+
+def _collect_log_digest_info(arc_name: str, cleaned_text: str, raw_file_size: int) -> dict[str, Any]:
+    """Summarize one sanitized log into stats, deduplicated issues, and short tail."""
+    lines = cleaned_text.splitlines()
+    line_count = len(lines)
+    first_ts = ""
+    last_ts = ""
+    issue_counts: dict[str, list[Any]] = {}  # key -> [count, first_ts, last_ts]
+    total_issues = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("--- ["):
+            continue
+        ts = _extract_raw_timestamp(stripped)
+        if ts:
+            if not first_ts:
+                first_ts = ts
+            last_ts = ts
+        if _DIGEST_ISSUE_RE.search(stripped):
+            total_issues += 1
+            key = _normalize_digest_line(stripped)
+            if not key:
+                continue
+            entry = issue_counts.get(key)
+            if entry is None:
+                issue_counts[key] = [1, ts, ts]
+            else:
+                entry[0] += 1
+                if ts:
+                    entry[2] = ts
+
+    ranked = sorted(issue_counts.items(), key=lambda kv: (-kv[1][0], kv[1][1]))[:DIGEST_MAX_PATTERNS_PER_FILE]
+    tail = [ln.rstrip() for ln in lines[-DIGEST_TAIL_LINES:] if ln.strip()] if arc_name in DIGEST_KEY_TAIL_LOGS else []
+
+    return {
+        "name": arc_name,
+        "raw_bytes": raw_file_size,
+        "included_bytes": len(cleaned_text.encode("utf-8")),
+        "lines": line_count,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "total_issues": total_issues,
+        "unique_issues": len(issue_counts),
+        "top_issues": ranked,
+        "tail": tail,
+    }
+
+
+def _format_errors_digest(window_label: str, infos: list[dict[str, Any]]) -> str:
+    """Render a compact errors_digest.txt summarizing all sanitized logs in the archive."""
+    out: list[str] = [
+        f"Kalitka Errors Digest ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
+        "=" * 72,
+        f"Log window: {window_label}",
+        "",
+        "Files summary:",
+    ]
+
+    for info in infos:
+        raw_kb = info["raw_bytes"] / 1024.0
+        inc_kb = info["included_bytes"] / 1024.0
+        period = f"{info['first_ts']} .. {info['last_ts']}" if info["first_ts"] else "-"
+        out.append(
+            f"  - {info['name']:<24} | file={raw_kb:8.1f} KB | in_zip={inc_kb:8.1f} KB | "
+            f"lines={info['lines']:>6} | issues={info['total_issues']:>6} ({info['unique_issues']} uniq) | {period}"
+        )
+
+    for info in infos:
+        if not info["top_issues"]:
+            continue
+        out.extend([
+            "",
+            f"=== {info['name']} — top issues ({info['total_issues']} total, {info['unique_issues']} unique) ===",
+        ])
+        for pattern, (count, f_ts, l_ts) in info["top_issues"]:
+            ts_note = ""
+            if f_ts and l_ts and f_ts != l_ts:
+                ts_note = f" [{f_ts} .. {l_ts}]"
+            elif f_ts:
+                ts_note = f" [{f_ts}]"
+            out.append(f"  [x{count}]{ts_note} {pattern}")
+
+    for info in infos:
+        if not info["tail"]:
+            continue
+        out.extend([
+            "",
+            f"=== {info['name']} — last {len(info['tail'])} lines ===",
+        ])
+        for ln in info["tail"]:
+            out.append(f"  {ln[:300]}")
+
+    return "\n".join(out) + "\n"
+
+
 def _allocate_size_budgets(sizes: dict[str, int], total_budget: int) -> dict[str, int]:
     """Fairly split remaining raw-byte budget so one huge log does not starve the others."""
     if sum(sizes.values()) <= total_budget:
@@ -452,6 +597,7 @@ def _build_summary_text(state: dict, window_label: str) -> str:
 def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | None, str]:
     """
     Create a sanitized ZIP diagnostic report on Desktop (or home dir on headless Linux) <= 20 MB raw.
+    Includes errors_digest.txt with file stats, deduplicated issues, and short tails.
     Never includes warp_config.json private key, geo subscription URL, or proxy node credentials.
     """
     use_window = hours is not None and hours > 0
@@ -520,6 +666,7 @@ def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | No
     zip_path = desktop / f"kalitka-report{suffix}-{stamp}.zip"
 
     total_raw_written = 0
+    digest_infos: list[dict[str, Any]] = []
     try:
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for arc_name, data in static_entries:
@@ -535,9 +682,14 @@ def build_diagnostic_report(hours: float | None = None) -> tuple[bool, Path | No
                 else:
                     raw_chunk = _read_tail_bytes(path, budget)
                 decoded = raw_chunk.decode("utf-8", errors="replace")
-                cleaned = sanitize_text(decoded, extra_secrets).encode("utf-8")
-                zf.writestr(arc_name, cleaned)
+                cleaned_text = sanitize_text(decoded, extra_secrets)
+                digest_infos.append(_collect_log_digest_info(arc_name, cleaned_text, path.stat().st_size))
+                zf.writestr(arc_name, cleaned_text.encode("utf-8"))
                 total_raw_written += len(raw_chunk)
+
+            digest_bytes = _format_errors_digest(window_label, digest_infos).encode("utf-8")
+            zf.writestr("errors_digest.txt", digest_bytes)
+            total_raw_written += len(digest_bytes)
 
         if IS_LINUX:
             from core.platform_utils import chown_to_real_user

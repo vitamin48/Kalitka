@@ -25,7 +25,7 @@ from config.settings import (
     load_state,
     save_state,
 )
-from core.dns_helper import DOH_PROVIDERS, probe_working_doh_provider
+from core.dns_helper import DOH_PROVIDERS, detect_active_physical_adapter, probe_working_doh_provider
 from core.platform_utils import IS_LINUX
 from core.updater import GEO_RULESETS, RU_RULESETS, load_geosite_catalog
 
@@ -311,7 +311,23 @@ def _build_base_config(
         outbounds: list[dict[str, Any]],
         route_final: str,
         experimental: dict[str, Any],
+        use_default_interface: bool = True,
 ) -> dict:
+    route_cfg: dict[str, Any] = {
+        "rules": route_rules,
+        "rule_set": rule_sets,
+        "default_domain_resolver": "dns-direct",
+        "final": route_final,
+    }
+    phys = detect_active_physical_adapter() if use_default_interface else None
+    if phys and phys.alias:
+        route_cfg["default_interface"] = phys.alias
+        logger.info("sing-box route.default_interface set to '%s'", phys.alias)
+    else:
+        route_cfg["auto_detect_interface"] = True
+        if use_default_interface:
+            logger.info("sing-box physical adapter not detected; falling back to auto_detect_interface=true")
+
     return {
         "log": {
             "level": "warn",
@@ -344,17 +360,16 @@ def _build_base_config(
             }
         ],
         "outbounds": outbounds,
-        "route": {
-            "rules": route_rules,
-            "rule_set": rule_sets,
-            "default_domain_resolver": "dns-direct",
-            "auto_detect_interface": True,
-            "final": route_final,
-        },
+        "route": route_cfg,
     }
 
 
-def _build_warp_config(state: dict, enabled_modules: list[str], dns_provider: str | None) -> dict:
+def _build_warp_config(
+        state: dict,
+        enabled_modules: list[str],
+        dns_provider: str | None,
+        use_default_interface: bool = True,
+) -> dict:
     warp_socks_port = int(state.get("warp_socks_port") or 1080)
     selected_geosites = list(state.get("warp_geosites") or [])
     if "youtube" in enabled_modules and "youtube" in selected_geosites:
@@ -442,10 +457,16 @@ def _build_warp_config(state: dict, enabled_modules: list[str], dns_provider: st
         outbounds=outbounds,
         route_final="direct",
         experimental=experimental,
+        use_default_interface=use_default_interface,
     )
 
 
-def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str | None) -> dict:
+def _build_geo_config(
+        state: dict,
+        enabled_modules: list[str],
+        dns_provider: str | None,
+        use_default_interface: bool = True,
+) -> dict:
     geo_mode = str(state.get("geo_mode") or "smart")
     if geo_mode not in ("full", "smart", "geo_only"):
         geo_mode = "smart"
@@ -502,6 +523,7 @@ def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str
             outbounds=outbounds,
             route_final=route_final,
             experimental=experimental,
+            use_default_interface=use_default_interface,
         )
 
     # Modes B ("smart") and C ("geo_only") share anti-loop, DNS hijack, private IPs
@@ -531,6 +553,7 @@ def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str
             outbounds=outbounds,
             route_final=route_final,
             experimental=experimental,
+            use_default_interface=use_default_interface,
         )
 
     # Mode C ("geo_only")
@@ -568,6 +591,7 @@ def _build_geo_config(state: dict, enabled_modules: list[str], dns_provider: str
         outbounds=outbounds,
         route_final=route_final,
         experimental=experimental,
+        use_default_interface=use_default_interface,
     )
 
 
@@ -576,6 +600,7 @@ def _build_combo_config(
         enabled_modules: list[str],
         dns_provider: str | None,
         combo_mode: str,
+        use_default_interface: bool = True,
 ) -> dict:
     """
     Build seamless failover sing-box config for WARP + Subscription (always Smart Routing Б):
@@ -689,6 +714,7 @@ def _build_combo_config(
         outbounds=outbounds,
         route_final="direct",
         experimental=experimental,
+        use_default_interface=use_default_interface,
     )
 
 
@@ -697,14 +723,15 @@ def build_singbox_config(
         enabled_modules: list[str],
         dns_provider: str | None = None,
         tunnel_mode: str | None = None,
+        use_default_interface: bool = True,
 ) -> dict:
     """Build sing-box 1.12+ TUN configuration for WARP, Subscription, or seamless WARP+Subscription combo."""
     mode = _resolve_tunnel_mode(state, enabled_modules, tunnel_mode)
     if mode in COMBO_TUNNEL_MODES:
-        return _build_combo_config(state, enabled_modules, dns_provider, mode)
+        return _build_combo_config(state, enabled_modules, dns_provider, mode, use_default_interface)
     if mode == "geo":
-        return _build_geo_config(state, enabled_modules, dns_provider)
-    return _build_warp_config(state, enabled_modules, dns_provider)
+        return _build_geo_config(state, enabled_modules, dns_provider, use_default_interface)
+    return _build_warp_config(state, enabled_modules, dns_provider, use_default_interface)
 
 
 def write_singbox_config(
@@ -712,12 +739,20 @@ def write_singbox_config(
         enabled_modules: list[str],
         dns_provider: str | None = None,
         tunnel_mode: str | None = None,
+        use_default_interface: bool = True,
 ) -> Path:
-    cfg = build_singbox_config(state, enabled_modules, dns_provider=dns_provider, tunnel_mode=tunnel_mode)
+    cfg = build_singbox_config(
+        state,
+        enabled_modules,
+        dns_provider=dns_provider,
+        tunnel_mode=tunnel_mode,
+        use_default_interface=use_default_interface,
+    )
     SINGBOX_CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     logger.info(
-        "Wrote sing-box config (%s) to %s",
+        "Wrote sing-box config (%s, default_if=%s) to %s",
         tunnel_mode or state.get("active_tunnel") or "auto",
+        use_default_interface,
         SINGBOX_CONFIG_FILE,
     )
     return SINGBOX_CONFIG_FILE

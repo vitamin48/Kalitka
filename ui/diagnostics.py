@@ -50,17 +50,48 @@ from ui.shared import (
 )
 
 
-def _usque_log_has_udp_unreachable() -> bool:
+def _read_usque_log_tail(max_bytes: int = 16384) -> str:
     if not USQUE_LOG_FILE.exists():
-        return False
+        return ""
     try:
         size = USQUE_LOG_FILE.stat().st_size
         with USQUE_LOG_FILE.open("rb") as f:
-            f.seek(max(0, size - 16384))
-            tail = f.read().decode("utf-8", errors="replace").lower()
-        return "network is unreachable" in tail and "udp" in tail
+            f.seek(max(0, size - max_bytes))
+            return f.read().decode("utf-8", errors="replace").lower()
     except OSError:
+        return ""
+
+
+def _usque_log_has_udp_unreachable() -> bool:
+    tail = _read_usque_log_tail()
+    return "network is unreachable" in tail and "udp" in tail
+
+
+def _usque_log_has_masque_timeout() -> bool:
+    """Return True if usque.log ends with an unresolved MASQUE timeout/disconnect."""
+    tail = _read_usque_log_tail()
+    if not tail:
         return False
+    last_connected = tail.rfind("connected to masque server")
+    last_timeout = max(
+        tail.rfind("failed to dial connect-ip: timeout: no recent network activity"),
+        tail.rfind("tunnel connection lost"),
+    )
+    return last_timeout != -1 and last_timeout > last_connected
+
+
+def _print_usque_log_hints() -> None:
+    if _usque_log_has_masque_timeout():
+        console.print(
+            "  [yellow][i] В usque.log зафиксирован таймаут/зависание MASQUE (HTTP/3). "
+            "Попробуйте переключить SNI из топ-3 или переподбрать SNI (возможен фолбэк на HTTP/2) "
+            "в «Настройки → Другое».[/yellow]"
+        )
+    if _usque_log_has_udp_unreachable():
+        console.print(
+            "  [dim][i] В usque.log зафиксирован известный баг UDP SOCKS5 (usque#151); "
+            "для сайтов WARP QUIC UDP/443 уже отключается автоматически (TCP HTTP/2).[/dim]"
+        )
 
 
 def _ask_report_hours() -> tuple[bool, float | None]:
@@ -115,7 +146,8 @@ def handle_create_diagnostic_report() -> None:
     console.print(Panel(
         "Из архива автоматически удалены: имя пользователя, имя ПК, локальные/внешние IP, "
         "URL подписки и ключи прокси-узлов.\n"
-        "Файл [bold]warp_config.json[/bold] (приватный ключ) в архив НЕ включён.\n\n"
+        "Файл [bold]warp_config.json[/bold] (приватный ключ) в архив НЕ включён.\n"
+        "В корень архива добавлен компактный [bold]errors_digest.txt[/bold].\n\n"
         f"Отправьте файл в личку канала: [bold yellow]{CHANNEL_DIRECT_URL}[/bold yellow]\n"
         f"Новости и обновления проекта: [bold cyan]{CHANNEL_URL}[/bold cyan] ({CHANNEL_HANDLE})",
         title="[dim]ОТЧЁТ ГОТОВ[/dim]",
@@ -290,6 +322,7 @@ def _run_readonly_diagnostics() -> None:
                     f"  [{color}][{'OK' if alive > 0 else '!'}][/{color}] Серверы Подписки: живых {alive} из {tested}")
             if not wok and (not api_ok or (tested > 0 and alive == 0)):
                 any_failed = True
+        _print_usque_log_hints()
 
     elif "warp" in modules and active_tunnel == "warp":
         wport = int(state.get("warp_socks_port") or 1080)
@@ -309,11 +342,7 @@ def _run_readonly_diagnostics() -> None:
             else:
                 console.print(f"  [red][FAIL][/red] WARP SOCKS5 (127.0.0.1:{wport}) не отвечает.")
                 any_failed = True
-        if _usque_log_has_udp_unreachable():
-            console.print(
-                "  [dim][i] В usque.log зафиксирован известный баг UDP SOCKS5 (usque#151); "
-                "для сайтов WARP QUIC UDP/443 уже отключается автоматически (TCP HTTP/2).[/dim]"
-            )
+        _print_usque_log_hints()
 
     if "geo" in modules:
         ok_cnt = int(state.get("geo_last_ok_count") or 0)
